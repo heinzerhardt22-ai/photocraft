@@ -528,18 +528,24 @@ pub(crate) fn object_candidates(doc: &photocraft_doc::Document, at: (i32, i32)) 
             break;
         }
         let point = photocraft_ml::sam::Point { x: (gx as f32 + 0.5) / n as f32 * ww, y: (gy as f32 + 0.5) / n as f32 * wh, positive: true };
-        let Some(Ok((mask, _))) = state.sam.predict(&[point]) else { continue };
-        let area = mask.as_raw().iter().filter(|&&v| v != 0).count() as u64;
-        // Tiny pieces (under 0.5 %) and masks that cover the whole window (over 90 %) are not objects here.
-        if area * 200 < total || area * 10 > total * 9 {
-            continue;
-        }
-        let small = compare_form(&mask);
-        if kept.iter().any(|(other, _)| same_form(other, &small)) {
-            continue;
-        }
-        if let Some(region) = region_of(&Analysis { window, mask }) {
-            kept.push((small, region));
+        let Some(Ok(masks)) = state.sam.predict_all(&[point]) else { continue };
+        // The decoder's three masks for one point: a part, a larger part and the whole object.
+        for (mask, _) in masks {
+            if kept.len() >= CANDIDATE_MAX {
+                break;
+            }
+            let area = mask.as_raw().iter().filter(|&&v| v != 0).count() as u64;
+            // Tiny pieces (under 0.5 %) and masks that cover the whole window (over 90 %) are not objects here.
+            if area * 200 < total || area * 10 > total * 9 {
+                continue;
+            }
+            let small = compare_form(&mask);
+            if kept.iter().any(|(other, _)| same_form(other, &small)) {
+                continue;
+            }
+            if let Some(region) = region_of(&Analysis { window, mask }) {
+                kept.push((small, region));
+            }
         }
     }
     let list: Vec<photocraft_algo::selection::Region> = kept.into_iter().map(|(_, r)| r).collect();

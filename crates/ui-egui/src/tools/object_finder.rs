@@ -667,8 +667,15 @@ fn under_pointer(f: &mut Finder, px: [i32; 2]) -> Option<AllObjects> {
     {
         return list.clone();
     }
-    let under: Vec<Arc<Region>> = f.all.iter().flat_map(|all| all.iter()).filter(|r| r.at(px[0], px[1]) >= 0.5).cloned().collect();
-    let list: Option<AllObjects> = (!under.is_empty()).then(|| Arc::from(under));
+    // Of the candidates under the pointer only the smallest is shown: the larger ones cover the whole face.
+    let smallest = f
+        .all
+        .iter()
+        .flat_map(|all| all.iter())
+        .filter(|r| r.at(px[0], px[1]) >= 0.5)
+        .min_by_key(|r| u64::from(r.bbox.width()) * u64::from(r.bbox.height()))
+        .cloned();
+    let list: Option<AllObjects> = smallest.map(|r| Arc::from(vec![r]));
     f.all_mask = None;
     f.under = Some((px, list.clone()));
     list

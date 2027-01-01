@@ -46,6 +46,12 @@ impl SamSession {
         Some(self.model.segment_with_box(emb, points, bbox))
     }
 
+    /// Like [`predict`](Self::predict), but returns every mask the decoder makes (see `segment_all_with_box`).
+    pub fn predict_all(&self, points: &[Point]) -> Option<Result<Vec<(GrayImage, f32)>>> {
+        let (_, emb) = self.cached.as_ref()?;
+        Some(self.model.segment_all_with_box(emb, points, None))
+    }
+
     /// How many times the encoder has run in this session. Used by the tests.
     pub fn encode_count(&self) -> usize {
         self.encodes

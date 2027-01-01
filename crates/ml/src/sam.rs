@@ -221,6 +221,16 @@ impl SamModel {
     /// Like [`segment`](Self::segment), with an optional box prompt in original image pixels.
     /// The box narrows the result to what lies inside it; points can still add or exclude parts.
     pub fn segment_with_box(&self, emb: &Embedding, points: &[Point], bbox: Option<PromptBox>) -> Result<(GrayImage, f32)> {
+        self.segment_all_with_box(emb, points, bbox)?
+            .into_iter()
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .ok_or_else(|| MlError::Inference("decoder returned no mask".into()))
+    }
+
+    /// Like [`segment_with_box`](Self::segment_with_box), but returns every mask the decoder makes for
+    /// the prompt, each with its predicted IoU. SAM answers with three masks at different scales (a part,
+    /// a larger part, the whole object); the best one is only one of them.
+    pub fn segment_all_with_box(&self, emb: &Embedding, points: &[Point], bbox: Option<PromptBox>) -> Result<Vec<(GrayImage, f32)>> {
         let (coords, labels) = prompt_arrays(points, bbox, emb.scale)?;
         let n = labels.len();
         let low = SAM_LOW_RES as i64;
@@ -243,10 +253,13 @@ impl SamModel {
 
         let masks = read_output(&outputs, "masks")?;
         let ious = read_output(&outputs, "iou_predictions")?;
-        let (best, iou) = ious.data.iter().copied().enumerate().fold((0usize, f32::NEG_INFINITY), |acc, (i, v)| if v > acc.1 { (i, v) } else { acc });
         let plane = SAM_LOW_RES * SAM_LOW_RES;
-        let logits = masks.data.get(best * plane..(best + 1) * plane).ok_or_else(|| MlError::Inference("decoder returned too few masks".into()))?;
-        Ok((logits_to_mask(logits, emb), iou))
+        (0..ious.data.len())
+            .map(|i| {
+                let logits = masks.data.get(i * plane..(i + 1) * plane).ok_or_else(|| MlError::Inference("decoder returned too few masks".into()))?;
+                Ok((logits_to_mask(logits, emb), ious.data[i]))
+            })
+            .collect()
     }
 }
 
