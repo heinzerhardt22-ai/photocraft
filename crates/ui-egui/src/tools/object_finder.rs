@@ -106,6 +106,8 @@ pub(crate) struct Finder {
     box_done: Option<[i32; 4]>,
     /// Local AI: the candidate search around the pointer, running off the UI thread.
     cand_job: Option<std::sync::mpsc::Receiver<Vec<Arc<Region>>>>,
+    /// The candidates under one pointer pixel, cached for that pixel (`under_pointer`).
+    under: Option<([i32; 2], Option<AllObjects>)>,
 }
 
 /// What [`update`] decided.
@@ -290,13 +292,14 @@ pub(crate) fn update(app: &mut PhotocraftApp, at: Option<[f64; 2]>, pressed: boo
     }
     let Some(f) = app.object_finder.as_mut() else { return Update::default() };
     let all = if local {
-        // Local AI: the candidate objects around the pointer, in the overlay. Nothing without a pointer.
-        if at.is_some() {
-            f.all.clone()
-        } else {
-            f.all = None;
-            f.all_mask = None;
-            None
+        // Local AI: only the candidates under the pointer, and none once it has left the canvas.
+        match at {
+            Some(p) => under_pointer(f, [p[0].floor() as i32, p[1].floor() as i32]),
+            None => {
+                f.under = None;
+                f.all_mask = None;
+                None
+            }
         }
     } else if show_all {
         advance_all(f, &doc_arc, layer, all_layers, ctx)
@@ -609,6 +612,7 @@ fn start(app: &PhotocraftApp) -> Option<Finder> {
         box_since: 0.0,
         box_done: None,
         cand_job: None,
+        under: None,
     })
 }
 
@@ -655,6 +659,21 @@ fn box_update(app: &mut PhotocraftApp, boxed: [i32; 4], now: f64, ctx: &egui::Co
     Update { shown: f.shown.clone(), ..Update::default() }
 }
 
+/// The candidates that contain pixel `px`, as the overlay's list; `None` when none does. Cached per
+/// pixel, so the overlay changes only when the pointer moves to another pixel.
+fn under_pointer(f: &mut Finder, px: [i32; 2]) -> Option<AllObjects> {
+    if let Some((at, list)) = &f.under
+        && *at == px
+    {
+        return list.clone();
+    }
+    let under: Vec<Arc<Region>> = f.all.iter().flat_map(|all| all.iter()).filter(|r| r.at(px[0], px[1]) >= 0.5).cloned().collect();
+    let list: Option<AllObjects> = (!under.is_empty()).then(|| Arc::from(under));
+    f.all_mask = None;
+    f.under = Some((px, list.clone()));
+    list
+}
+
 /// Takes the candidate list if its search has finished, and puts it in the overlay.
 fn take_candidates(f: &mut Finder) {
     let Some(rx) = &f.cand_job else { return };
@@ -662,6 +681,7 @@ fn take_candidates(f: &mut Finder) {
         Ok(list) => {
             f.cand_job = None;
             f.all = (!list.is_empty()).then(|| Arc::from(list));
+            f.under = None;
             f.all_mask = None;
         }
         Err(std::sync::mpsc::TryRecvError::Empty) => {}
