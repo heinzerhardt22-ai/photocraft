@@ -4,6 +4,7 @@
 //! ONNX Runtime. The first model is Segment Anything 2.1 (tiny), see [`sam`].
 
 pub mod sam;
+pub mod session;
 
 /// Errors from model loading and inference.
 #[derive(Debug, thiserror::Error)]

@@ -54,3 +54,29 @@ fn a_positive_point_selects_the_disc() {
     assert!(selected / disc_area < 1.5, "the mask does not spread far past the disc");
     assert!(iou.is_finite() && iou > 0.5, "the model reports a plausible IoU: {iou}");
 }
+
+#[test]
+#[ignore = "needs SAM model files and ORT_DYLIB_PATH"]
+fn the_encoder_runs_once_per_image_key() {
+    use photocraft_ml::session::SamSession;
+    use std::sync::Arc;
+    let (Some(enc), Some(dec)) = (env_path("SAM_ENCODER"), env_path("SAM_DECODER")) else {
+        panic!("set SAM_ENCODER and SAM_DECODER to the model files");
+    };
+    let model = Arc::new(SamModel::load(&enc, &dec).expect("models load"));
+    let mut session = SamSession::new(model);
+    let (img, (cx, cy), _) = disc_image();
+    let prompt = [Point { x: cx, y: cy, positive: true }];
+
+    session.prepare(7, &img).expect("prepare");
+    // Several prompts on the same image: hover moves, then a click.
+    for dx in [0.0f32, 4.0, -4.0] {
+        let p = [Point { x: cx + dx, y: cy, positive: true }];
+        session.predict(&p).expect("prepared").expect("decode");
+    }
+    session.predict(&prompt).expect("prepared").expect("decode");
+    assert_eq!(session.encode_count(), 1, "the same image key is encoded once");
+
+    session.prepare(8, &img).expect("prepare again");
+    assert_eq!(session.encode_count(), 2, "a new key encodes again");
+}
