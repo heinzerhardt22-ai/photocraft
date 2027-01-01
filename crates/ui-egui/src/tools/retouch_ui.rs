@@ -1389,7 +1389,12 @@ pub fn finish_object_selection(app: &mut PhotocraftApp, start: [f64; 2], end: [f
     if app.ui.tool_options.object_local_ai && (w < OBJECT_SELECTION_MIN_RECT_SIDE || h < OBJECT_SELECTION_MIN_RECT_SIDE) {
         // Local AI: the object under the click from the local SAM model (`select.objectAt`), no edge search.
         // A click that finds no model or no object says so instead of failing silently.
-        let point = json!({"x": end[0].round() as i32, "y": end[1].round() as i32, "mode": mode});
+        // The visible part of the document: zoomed in, the model sees more detail of the area around the click.
+        let crop = crate::canvas::document_display::active_view(app).map(|view| {
+            let r = crate::canvas::visible_doc_rect(&view);
+            json!([r.x0, r.y0, r.x1 - r.x0, r.y1 - r.y0])
+        });
+        let point = json!({"x": end[0].round() as i32, "y": end[1].round() as i32, "mode": mode, "crop": crop});
         if let Err(why) = app.run("select.objectAt", point) {
             let _ = crate::dialogs::alerts::alert(app, why);
         }

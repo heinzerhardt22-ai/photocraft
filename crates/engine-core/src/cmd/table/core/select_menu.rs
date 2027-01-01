@@ -63,13 +63,32 @@ pub fn specs() -> Vec<CommandSpec> {
                 apply_mask(s, width, height, &bytes, &mode)
             }
         ),
-        cmd!("select.objectAt", "Object Selection", [], None, r##"{"x":i32,"y":i32,"mode":"replace|add|subtract|intersect"="replace"}"##, has_doc, |s, p| {
-            let get = |k: &str| int_i32("select.objectAt", p, k).and_then(|v| v.ok_or_else(|| bad("select.objectAt", format!("missing `{k}`"))));
-            let (x, y) = (get("x")?, get("y")?);
-            let mode = p.get("mode").and_then(Value::as_str).unwrap_or("replace").to_string();
-            let (width, height, mask) = object_mask(s, x, y)?;
-            apply_mask(s, width, height, &mask, &mode)
-        }),
+        cmd!(
+            "select.objectAt",
+            "Object Selection",
+            [],
+            None,
+            r##"{"x":i32,"y":i32,"mode":"replace|add|subtract|intersect"="replace","crop":[x,y,width,height]?}"##,
+            has_doc,
+            |s, p| {
+                let get = |k: &str| int_i32("select.objectAt", p, k).and_then(|v| v.ok_or_else(|| bad("select.objectAt", format!("missing `{k}`"))));
+                let (x, y) = (get("x")?, get("y")?);
+                let mode = p.get("mode").and_then(Value::as_str).unwrap_or("replace").to_string();
+                let crop = match p.get("crop") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::Array(v)) if v.len() == 4 => {
+                        let mut out = [0i32; 4];
+                        for (slot, value) in out.iter_mut().zip(v) {
+                            *slot = value.as_i64().ok_or_else(|| bad("select.objectAt", "`crop` holds whole numbers"))? as i32;
+                        }
+                        Some(out)
+                    }
+                    Some(_) => return Err(bad("select.objectAt", "`crop` is [x, y, width, height]")),
+                };
+                let (width, height, mask) = object_mask(s, x, y, crop)?;
+                apply_mask(s, width, height, &mask, &mode)
+            }
+        ),
         cmd!(
             "select.rect",
             "Rectangular Selection",
@@ -244,9 +263,35 @@ pub(crate) fn apply_mask(s: &mut crate::Session, width: u32, height: u32, bytes:
     Ok(Value::Null)
 }
 
+/// The largest window the model encodes, in document pixels. A bigger view is cut down around the click.
+const OBJECT_WINDOW_MAX: i32 = 2048;
+
+/// The part of the document the model sees: `crop` (or the whole document) cut to [`OBJECT_WINDOW_MAX`] around the
+/// click. A crop that misses the click, or lies outside the document, falls back to the whole document.
+fn object_window(area: photocraft_geom::Rect, x: i32, y: i32, crop: Option<[i32; 4]>) -> photocraft_geom::Rect {
+    use photocraft_geom::Rect;
+    let requested = match crop {
+        Some([cx, cy, cw, ch]) => Rect::from_xywh(cx, cy, cw.max(0) as u32, ch.max(0) as u32).intersect(&area),
+        None => area,
+    };
+    let requested = if requested.contains(x, y) { requested } else { area };
+    let (x0, w) = window_axis(requested.x0, requested.width() as i32, x, OBJECT_WINDOW_MAX);
+    let (y0, h) = window_axis(requested.y0, requested.height() as i32, y, OBJECT_WINDOW_MAX);
+    Rect::from_xywh(x0, y0, w as u32, h as u32)
+}
+
+/// One axis of [`object_window`]: `len` at `start`, or at most `max` long, placed around `point`.
+fn window_axis(start: i32, len: i32, point: i32, max: i32) -> (i32, i32) {
+    if len <= max {
+        return (start, len);
+    }
+    ((point - max / 2).clamp(start, start + len - max), max)
+}
+
 /// The object under the document point (x, y) as a GRAY8 mask of document size, from the local SAM model. The model
-/// loads on first use, and the encoder runs again only when the flattened image has changed since the last call.
-fn object_mask(s: &mut crate::Session, x: i32, y: i32) -> crate::Result<(u32, u32, Vec<u8>)> {
+/// sees [`object_window`] at full resolution. It loads on first use, and the encoder runs again only when the window's
+/// pixels have changed since the last call.
+fn object_mask(s: &mut crate::Session, x: i32, y: i32, crop: Option<[i32; 4]>) -> crate::Result<(u32, u32, Vec<u8>)> {
     use std::hash::{Hash, Hasher};
     let doc = s.active().ok_or_else(|| bad("select.objectAt", "no document open"))?.doc.clone();
     let area = doc.bounds();
@@ -254,12 +299,15 @@ fn object_mask(s: &mut crate::Session, x: i32, y: i32) -> crate::Result<(u32, u3
         return Err(bad("select.objectAt", format!("point {x},{y} is outside the document")));
     }
     let (width, height) = (area.width(), area.height());
+    let window = object_window(area, x, y, crop);
+    let (ww, wh) = (window.width(), window.height());
     // Flattened on white so that transparent pixels do not read as black to the model.
-    let flat = photocraft_compose::flatten_to_surface(&doc, photocraft_color::PixelFormat::RGBA8, Some([1.0; 3]));
-    let rgba = flat.to_interleaved(area);
+    let flat = photocraft_compose::composite_to_surface(&doc, window, photocraft_color::PixelFormat::RGBA8, Some([1.0; 3]));
+    let rgba = flat.to_interleaved(window);
     let rgb: Vec<u8> = rgba.as_chunks::<4>().0.iter().flat_map(|px| [px[0], px[1], px[2]]).collect();
-    let image = image::RgbImage::from_raw(width, height, rgb).ok_or_else(|| bad("select.objectAt", "the flattened image has an unexpected size"))?;
+    let image = image::RgbImage::from_raw(ww, wh, rgb).ok_or_else(|| bad("select.objectAt", "the flattened image has an unexpected size"))?;
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    (window.x0, window.y0, window.x1, window.y1).hash(&mut hasher);
     rgba.hash(&mut hasher);
     let key = hasher.finish();
 
@@ -270,13 +318,54 @@ fn object_mask(s: &mut crate::Session, x: i32, y: i32) -> crate::Result<(u32, u3
     }
     let sam = s.object_select.as_mut().ok_or_else(|| bad("select.objectAt", "the object model is not loaded"))?;
     sam.prepare(key, &image).map_err(|e| bad("select.objectAt", e.to_string()))?;
-    let point = photocraft_ml::sam::Point { x: x as f32, y: y as f32, positive: true };
+    let point = photocraft_ml::sam::Point { x: (x - window.x0) as f32, y: (y - window.y0) as f32, positive: true };
     let (mask, _score) = match sam.predict(&[point]) {
         Some(result) => result.map_err(|e| bad("select.objectAt", e.to_string()))?,
         None => return Err(bad("select.objectAt", "the object model returned no mask")),
     };
-    if mask.width() != width || mask.height() != height {
-        return Err(bad("select.objectAt", "the object mask does not match the document"));
+    if mask.width() != ww || mask.height() != wh {
+        return Err(bad("select.objectAt", "the object mask does not match its window"));
     }
-    Ok((width, height, mask.into_raw()))
+    // Copy the window's rows into a mask of document size; everything outside the window stays unselected.
+    let mut full = vec![0u8; (width as usize) * (height as usize)];
+    let (left, top) = ((window.x0 - area.x0) as usize, (window.y0 - area.y0) as usize);
+    for (row, src) in mask.as_raw().chunks_exact(ww as usize).enumerate() {
+        let start = (top + row) * width as usize + left;
+        full[start..start + src.len()].copy_from_slice(src);
+    }
+    Ok((width, height, full))
+}
+
+#[cfg(test)]
+mod object_window_tests {
+    use super::{object_window, window_axis};
+    use photocraft_geom::Rect;
+
+    #[test]
+    fn a_crop_inside_the_document_is_the_window() {
+        let area = Rect::from_xywh(0, 0, 4000, 3000);
+        let w = object_window(area, 1000, 1000, Some([900, 900, 200, 200]));
+        assert_eq!((w.x0, w.y0, w.x1, w.y1), (900, 900, 1100, 1100), "the visible crop is the window when it is small");
+    }
+
+    #[test]
+    fn a_large_crop_is_cut_around_the_click() {
+        let area = Rect::from_xywh(0, 0, 6000, 6000);
+        let w = object_window(area, 3000, 3000, None);
+        assert!(w.width() as i32 <= super::OBJECT_WINDOW_MAX && w.height() as i32 <= super::OBJECT_WINDOW_MAX);
+        assert!(w.x0 <= 3000 && 3000 < w.x1, "the click stays inside the window");
+    }
+
+    #[test]
+    fn a_crop_that_misses_the_click_falls_back_to_the_document() {
+        let area = Rect::from_xywh(0, 0, 800, 600);
+        let w = object_window(area, 700, 500, Some([0, 0, 100, 100]));
+        assert_eq!(w, area, "a crop that does not contain the click is not used");
+    }
+
+    #[test]
+    fn a_window_never_leaves_the_document() {
+        let (start, len) = window_axis(0, 6000, 5990, 2048);
+        assert!(start >= 0 && start + len <= 6000, "the window stays on the document");
+    }
 }
