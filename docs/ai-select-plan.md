@@ -28,7 +28,7 @@ Offen, was ich noch nicht geprüft habe: Undo/Redo-Mechanik der Engine, Speicher
 
 | Bereich | Neu oder geändert | Zweck |
 |---|---|---|
-| `crates/ai_masking` (neu) | neu | ONNX-Runtime-Anbindung, Encoder/Decoder, Embedding-Cache, Hintergrund-Thread mit Abbruch |
+| `crates/ml` (existiert als Platzhalter in `xtask/src/layers.rs`, Layer 4) | neu befüllt | ONNX-Runtime-Anbindung, Encoder/Decoder, Embedding-Cache, Hintergrund-Thread mit Abbruch |
 | `crates/ui-egui/src/canvas/tools` | erweitert | Werkzeug „Objektauswahl“: Hover-Vorschau als Overlay, Klick übernimmt, Escape verwirft |
 | Engine (Maskenbereich) | erweitert | Übernahme der Maske als Ebenenmaske, Undo/Redo |
 | `crates/automation` | optional | Tests und Benchmarks über das Control-Protokoll |

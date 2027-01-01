@@ -1,0 +1,17 @@
+[package]
+name = "photocraft-ml"
+description = "Local machine-learning inference (ONNX Runtime) for PhotoCraft: the SAM 2.1 point-prompt model"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+image = { workspace = true }
+thiserror = { workspace = true }
+# ONNX Runtime bindings (MIT OR Apache-2.0). The runtime library is loaded at run time
+# (`ORT_DYLIB_PATH`), so no binary is downloaded at build time.
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["load-dynamic"] }
