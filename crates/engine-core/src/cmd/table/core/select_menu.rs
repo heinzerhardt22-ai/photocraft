@@ -352,6 +352,8 @@ fn shared_model(cmd: &str) -> crate::Result<std::sync::Arc<photocraft_ml::sam::S
 struct PreviewState {
     sam: photocraft_ml::session::SamSession,
     window: Option<photocraft_geom::Rect>,
+    /// The candidate objects found for `window`, kept while the pointer stays in that window.
+    candidates: Option<(photocraft_geom::Rect, Vec<photocraft_algo::selection::Region>)>,
 }
 
 static PREVIEW: std::sync::Mutex<Option<PreviewState>> = std::sync::Mutex::new(None);
@@ -482,7 +484,7 @@ pub(crate) fn object_region(doc: &photocraft_doc::Document, click: Option<(i32, 
     let mut guard = PREVIEW.lock().unwrap_or_else(|e| e.into_inner());
     if guard.is_none() {
         let model = shared_model("object preview").ok()?;
-        *guard = Some(PreviewState { sam: photocraft_ml::session::SamSession::new(model), window: None });
+        *guard = Some(PreviewState { sam: photocraft_ml::session::SamSession::new(model), window: None, candidates: None });
     }
     let state = guard.as_mut()?;
     let analysis = analyse("object preview", doc, &mut state.sam, ObjectPrompt { click, boxed }, None, state.window).ok()?;
@@ -490,10 +492,95 @@ pub(crate) fn object_region(doc: &photocraft_doc::Document, click: Option<(i32, 
     region_of(&analysis)
 }
 
+/// Grid points per side that the candidate search asks the model about, over the analysis window.
+const CANDIDATE_GRID: u32 = 8;
+/// Most candidates kept for one window.
+const CANDIDATE_MAX: usize = 24;
+/// Side of the square the candidates are compared on, so duplicates are found at low cost.
+const CANDIDATE_COMPARE: usize = 128;
+
+/// The objects the model finds around `at`, for the hover's candidate overlay: one decoder run per
+/// point of a grid over the analysis window, with tiny masks, masks covering nearly the whole window
+/// and duplicates left out. Cached per window, so a pointer that stays in the window costs nothing.
+pub(crate) fn object_candidates(doc: &photocraft_doc::Document, at: (i32, i32)) -> Vec<photocraft_algo::selection::Region> {
+    let mut guard = PREVIEW.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.is_none() {
+        let Ok(model) = shared_model("object preview") else { return Vec::new() };
+        *guard = Some(PreviewState { sam: photocraft_ml::session::SamSession::new(model), window: None, candidates: None });
+    }
+    let Some(state) = guard.as_mut() else { return Vec::new() };
+    let Ok(analysis) = analyse("object preview", doc, &mut state.sam, ObjectPrompt { click: Some(at), boxed: None }, None, state.window) else {
+        return Vec::new();
+    };
+    state.window = Some(analysis.window);
+    if let Some((window, list)) = &state.candidates
+        && *window == analysis.window
+    {
+        return list.clone();
+    }
+    let window = analysis.window;
+    let (ww, wh) = (window.width() as f32, window.height() as f32);
+    let total = u64::from(window.width()) * u64::from(window.height());
+    let mut kept: Vec<(Vec<bool>, photocraft_algo::selection::Region)> = Vec::new();
+    let n = CANDIDATE_GRID;
+    for (gy, gx) in (0..n).flat_map(|gy| (0..n).map(move |gx| (gy, gx))) {
+        if kept.len() >= CANDIDATE_MAX {
+            break;
+        }
+        let point = photocraft_ml::sam::Point { x: (gx as f32 + 0.5) / n as f32 * ww, y: (gy as f32 + 0.5) / n as f32 * wh, positive: true };
+        let Some(Ok((mask, _))) = state.sam.predict(&[point]) else { continue };
+        let area = mask.as_raw().iter().filter(|&&v| v != 0).count() as u64;
+        // Tiny pieces (under 0.5 %) and masks that cover the whole window (over 90 %) are not objects here.
+        if area * 200 < total || area * 10 > total * 9 {
+            continue;
+        }
+        let small = compare_form(&mask);
+        if kept.iter().any(|(other, _)| same_form(other, &small)) {
+            continue;
+        }
+        if let Some(region) = region_of(&Analysis { window, mask }) {
+            kept.push((small, region));
+        }
+    }
+    let list: Vec<photocraft_algo::selection::Region> = kept.into_iter().map(|(_, r)| r).collect();
+    state.candidates = Some((window, list.clone()));
+    list
+}
+
+/// A mask reduced to a `CANDIDATE_COMPARE` square of yes/no cells, nearest sample.
+fn compare_form(mask: &image::GrayImage) -> Vec<bool> {
+    let (w, h) = mask.dimensions();
+    let side = CANDIDATE_COMPARE as u32;
+    (0..side * side)
+        .map(|i| {
+            let (x, y) = (i % side, i / side);
+            mask.get_pixel((x * w / side).min(w - 1), (y * h / side).min(h - 1))[0] != 0
+        })
+        .collect()
+}
+
+/// Whether two reduced masks overlap closely enough to be the same object (intersection over union above 0.85).
+fn same_form(a: &[bool], b: &[bool]) -> bool {
+    let (mut inter, mut union) = (0u32, 0u32);
+    for (&x, &y) in a.iter().zip(b) {
+        inter += u32::from(x && y);
+        union += u32::from(x || y);
+    }
+    union > 0 && f64::from(inter) / f64::from(union) > 0.85
+}
+
 #[cfg(test)]
 mod object_region_tests {
-    use super::{Analysis, region_of};
+    use super::{Analysis, compare_form, region_of, same_form};
     use photocraft_geom::Rect;
+
+    #[test]
+    fn the_same_shape_is_a_duplicate_and_a_different_one_is_not() {
+        let square = image::GrayImage::from_fn(64, 64, |x, y| image::Luma([if x < 32 && y < 32 { 255 } else { 0 }]));
+        let shifted = image::GrayImage::from_fn(64, 64, |x, y| image::Luma([if x >= 32 && y >= 32 { 255 } else { 0 }]));
+        assert!(same_form(&compare_form(&square), &compare_form(&square)));
+        assert!(!same_form(&compare_form(&square), &compare_form(&shifted)));
+    }
 
     #[test]
     fn the_region_is_the_box_of_the_selected_pixels_in_document_space() {

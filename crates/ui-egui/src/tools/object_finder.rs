@@ -40,8 +40,8 @@ use egui::Color32;
 use photocraft_algo::selection::Region;
 use photocraft_doc::{DocId, Document, LayerId};
 use photocraft_engine::smartselect_cmds::{
-    OBJECT_FINDER_ENTRIES, choose_object_can_seed, click_reports_sampled_pixels_error, find_all_objects, find_box_local, find_choose_object, find_object,
-    find_object_local, plain_group_active, sampled_target,
+    OBJECT_FINDER_ENTRIES, choose_object_can_seed, click_reports_sampled_pixels_error, find_all_objects, find_box_local, find_candidates_local,
+    find_choose_object, find_object, find_object_local, plain_group_active, sampled_target,
 };
 
 use crate::PhotocraftApp;
@@ -104,6 +104,8 @@ pub(crate) struct Finder {
     box_seen: Option<[i32; 4]>,
     box_since: f64,
     box_done: Option<[i32; 4]>,
+    /// Local AI: the candidate search around the pointer, running off the UI thread.
+    cand_job: Option<std::sync::mpsc::Receiver<Vec<Arc<Region>>>>,
 }
 
 /// What [`update`] decided.
@@ -287,7 +289,16 @@ pub(crate) fn update(app: &mut PhotocraftApp, at: Option<[f64; 2]>, pressed: boo
         }
     }
     let Some(f) = app.object_finder.as_mut() else { return Update::default() };
-    let all = if show_all {
+    let all = if local {
+        // Local AI: the candidate objects around the pointer, in the overlay. Nothing without a pointer.
+        if at.is_some() {
+            f.all.clone()
+        } else {
+            f.all = None;
+            f.all_mask = None;
+            None
+        }
+    } else if show_all {
         advance_all(f, &doc_arc, layer, all_layers, ctx)
     } else {
         f.all_job = None;
@@ -358,6 +369,7 @@ pub(crate) fn update(app: &mut PhotocraftApp, at: Option<[f64; 2]>, pressed: boo
             Err(std::sync::mpsc::TryRecvError::Disconnected) => f.job = None,
         }
     }
+    take_candidates(f);
     let inside = |r: &Region| r.at(px[0], px[1]) >= 0.5;
     let seeds = || choose_object_can_seed(&doc_arc, at[0] as f32, at[1] as f32);
     // A shown brush highlight is kept only while a click on the new pixel would find it: the
@@ -388,6 +400,9 @@ pub(crate) fn update(app: &mut PhotocraftApp, at: Option<[f64; 2]>, pressed: boo
             Lookup::Edge
         };
         f.job = Some(spawn(Arc::clone(&doc_arc), layer, all_layers, lookup, px, at, ctx.clone()));
+        if local && f.cand_job.is_none() {
+            f.cand_job = Some(spawn_candidates(Arc::clone(&doc_arc), at, ctx.clone()));
+        }
     }
     let resting = f.shown.is_none() && !missed && now - f.since < DEBOUNCE;
     if resting {
@@ -593,6 +608,7 @@ fn start(app: &PhotocraftApp) -> Option<Finder> {
         box_seen: None,
         box_since: 0.0,
         box_done: None,
+        cand_job: None,
     })
 }
 
@@ -637,6 +653,38 @@ fn box_update(app: &mut PhotocraftApp, boxed: [i32; 4], now: f64, ctx: &egui::Co
         craft::ui::runtime::frame::request_repaint_after(ctx, DEBOUNCE - (now - f.box_since).max(0.0));
     }
     Update { shown: f.shown.clone(), ..Update::default() }
+}
+
+/// Takes the candidate list if its search has finished, and puts it in the overlay.
+fn take_candidates(f: &mut Finder) {
+    let Some(rx) = &f.cand_job else { return };
+    match rx.try_recv() {
+        Ok(list) => {
+            f.cand_job = None;
+            f.all = (!list.is_empty()).then(|| Arc::from(list));
+            f.all_mask = None;
+        }
+        Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        Err(std::sync::mpsc::TryRecvError::Disconnected) => f.cand_job = None,
+    }
+}
+
+/// Starts the Local AI candidate search around `at` on a worker thread. The list arrives on the
+/// returned channel; a dropped worker shows up there as a disconnected channel.
+fn spawn_candidates(doc: Arc<Document>, at: [f64; 2], ctx: egui::Context) -> std::sync::mpsc::Receiver<Vec<Arc<Region>>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let work = move || {
+        let list: Vec<Arc<Region>> = find_candidates_local(&doc, at[0] as f32, at[1] as f32).into_iter().map(Arc::new).collect();
+        let _ = tx.send(list);
+        ctx.request_repaint();
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = std::thread::Builder::new().name("object-candidates".into()).spawn(work);
+    }
+    #[cfg(target_arch = "wasm32")]
+    work();
+    rx
 }
 
 /// Starts the Local AI lookup for the box `boxed` on a worker thread, as [`spawn`] does for a point.

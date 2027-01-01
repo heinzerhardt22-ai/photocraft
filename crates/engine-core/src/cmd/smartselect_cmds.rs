@@ -442,6 +442,11 @@ pub fn find_object_local(doc: &Document, x: f32, y: f32) -> Option<Region> {
     crate::cmd::table::core::select_menu::object_region(doc, Some((x.floor() as i32, y.floor() as i32)), None)
 }
 
+/// The objects Local AI finds around document point `(x, y)`, for the hover's candidate overlay.
+pub fn find_candidates_local(doc: &Document, x: f32, y: f32) -> Vec<Region> {
+    crate::cmd::table::core::select_menu::object_candidates(doc, (x.floor() as i32, y.floor() as i32))
+}
+
 /// Object Selection's drag preview with Local AI: the object inside the box `[x0, y0, x1, y1]` in
 /// document pixels, from the composite of the visible layers.
 pub fn find_box_local(doc: &Document, boxed: [i32; 4]) -> Option<Region> {
