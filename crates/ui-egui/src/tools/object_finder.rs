@@ -682,10 +682,15 @@ pub(crate) fn show(ui: &mut egui::Ui, app: &mut PhotocraftApp, rect: egui::Rect,
     }
     // Object Selection's Overlay Options shape only its own preview: the Adjustment Brush's "Choose an
     // object" keeps the default hover look (#17619).
+    // Local AI with Alt held: the preview is what Alt-click would subtract, so it takes a red tint.
+    let subtracting = app.ui.tool == Tool::ObjectSelection && app.ui.tool_options.object_local_ai && ctx.input(|i| i.modifiers.alt);
     let look = if app.ui.tool == Tool::AdjustmentBrush {
         None
     } else {
-        let Some(look) = overlay_look(&app.ui.tool_options) else { return };
+        let Some(mut look) = overlay_look(&app.ui.tool_options) else { return };
+        if subtracting {
+            look.color = Color32::from_rgb(0xE0, 0x4B, 0x4B);
+        }
         if !overlay_draws(&look) {
             return;
         }
