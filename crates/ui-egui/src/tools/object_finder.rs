@@ -40,8 +40,8 @@ use egui::Color32;
 use photocraft_algo::selection::Region;
 use photocraft_doc::{DocId, Document, LayerId};
 use photocraft_engine::smartselect_cmds::{
-    OBJECT_FINDER_ENTRIES, choose_object_can_seed, click_reports_sampled_pixels_error, find_all_objects, find_choose_object, find_object, plain_group_active,
-    sampled_target,
+    OBJECT_FINDER_ENTRIES, choose_object_can_seed, click_reports_sampled_pixels_error, find_all_objects, find_box_local, find_choose_object, find_object,
+    find_object_local, plain_group_active, sampled_target,
 };
 
 use crate::PhotocraftApp;
@@ -100,6 +100,10 @@ pub(crate) struct Finder {
     all: Option<AllObjects>,
     /// The one hover mask of `all` and the hovered object, with the hovered object it was made with.
     all_mask: Option<(Option<Arc<Region>>, HoverMask)>,
+    /// Local AI drag preview: the box last seen, when it changed, and the box the last lookup was started for.
+    box_seen: Option<[i32; 4]>,
+    box_since: f64,
+    box_done: Option<[i32; 4]>,
 }
 
 /// What [`update`] decided.
@@ -231,6 +235,13 @@ fn mask_of(serials: &mut craft::ui::primitives::Serials, r: &Region) -> HoverMas
 /// While the rest has not yet lasted [`DEBOUNCE`] it asks `ctx` for one repaint at its end.
 pub(crate) fn update(app: &mut PhotocraftApp, at: Option<[f64; 2]>, pressed: bool, now: f64, ctx: &egui::Context) -> Update {
     let at = at.filter(|p| p[0].is_finite() && p[1].is_finite());
+    // Local AI drag: the rectangle being dragged is what is previewed, while the button is down.
+    if !pressed {
+        app.object_box_drag = None;
+    }
+    if let Some(boxed) = app.object_box_drag {
+        return box_update(app, boxed, now, ctx);
+    }
     // Show all objects needs no pointer over the canvas (#18430).
     let show_all = app.ui.tool_options.object_show_all_objects;
     // With the Adjustment Brush's "Choose an object" on, ⌥ and Ctrl stand in for the Eyedropper and
@@ -249,6 +260,8 @@ pub(crate) fn update(app: &mut PhotocraftApp, at: Option<[f64; 2]>, pressed: boo
         f.doc == doc && f.revision == revision && f.target == target && f.all_layers == all_layers && f.brush == (app.ui.tool == Tool::AdjustmentBrush)
     });
     let doc_arc = Arc::clone(&st.doc);
+    // Object Selection with Local AI (the SAM model): hover lookups bypass the edge-search cache.
+    let local = app.ui.tool == Tool::ObjectSelection && app.ui.tool_options.object_local_ai;
     // A plain group's click commits the whole canvas (#12863): a settled highlight on a
     // composite object under the pointer would name an object the click does not select, so
     // hover shows nothing in exactly that state (#15472 review).
@@ -320,7 +333,9 @@ pub(crate) fn update(app: &mut PhotocraftApp, at: Option<[f64; 2]>, pressed: boo
             Ok(found) => {
                 if let Some(r) = found {
                     if photocraft_engine::layer_multi_cmds::same_pixels(&job.doc, &doc_arc) {
-                        if f.brush {
+                        if local {
+                            f.shown = Some(Arc::clone(&r));
+                        } else if f.brush {
                             if f.found.len() >= OBJECT_FINDER_ENTRIES {
                                 f.found.remove(0);
                             }
@@ -352,6 +367,8 @@ pub(crate) fn update(app: &mut PhotocraftApp, at: Option<[f64; 2]>, pressed: boo
         f.shown = if f.brush {
             // As Object Selection's cache lookup: not where a click would find nothing.
             f.found.iter().rev().find(|r| inside(r)).filter(|_| seeds()).cloned()
+        } else if local {
+            None
         } else {
             app.session.object_finder().lookup(&doc_arc, target, at[0] as f32, at[1] as f32)
         };
@@ -363,7 +380,14 @@ pub(crate) fn update(app: &mut PhotocraftApp, at: Option<[f64; 2]>, pressed: boo
     }
     let missed = f.misses.iter().any(|m| (m[0] - px[0]).abs() <= 2 && (m[1] - px[1]).abs() <= 2);
     if f.shown.is_none() && f.job.is_none() && !missed && now - f.since >= DEBOUNCE && doc_arc.bounds().contains(px[0], px[1]) {
-        f.job = Some(spawn(Arc::clone(&doc_arc), layer, all_layers, f.brush, px, at, ctx.clone()));
+        let lookup = if f.brush {
+            Lookup::Brush
+        } else if local {
+            Lookup::Local
+        } else {
+            Lookup::Edge
+        };
+        f.job = Some(spawn(Arc::clone(&doc_arc), layer, all_layers, lookup, px, at, ctx.clone()));
     }
     let resting = f.shown.is_none() && !missed && now - f.since < DEBOUNCE;
     if resting {
@@ -450,13 +474,26 @@ pub(crate) fn show_all_ends_with_tool(app: &mut PhotocraftApp) {
 
 /// Starts the lookup at `at`, "Choose an object"'s for the Adjustment Brush (`brush`) and Object
 /// Selection's otherwise; the job asks `ctx` for a repaint when it has sent its result.
-fn spawn(doc: Arc<Document>, layer: Option<LayerId>, all_layers: bool, brush: bool, px: [i32; 2], at: [f64; 2], ctx: egui::Context) -> Job {
+/// Which lookup a hover job runs: the Adjustment Brush's, Object Selection's with Local AI, or its edge search.
+#[derive(Clone, Copy, PartialEq)]
+enum Lookup {
+    Brush,
+    Local,
+    Edge,
+}
+
+fn spawn(doc: Arc<Document>, layer: Option<LayerId>, all_layers: bool, lookup: Lookup, px: [i32; 2], at: [f64; 2], ctx: egui::Context) -> Job {
     let (tx, rx) = std::sync::mpsc::channel();
     let work = {
         let doc = Arc::clone(&doc);
         move || {
             let (x, y) = (at[0] as f32, at[1] as f32);
-            let found = if brush { find_choose_object(&doc, x, y) } else { find_object(&doc, layer, all_layers, x, y) }.map(Arc::new);
+            let found = match lookup {
+                Lookup::Brush => find_choose_object(&doc, x, y),
+                Lookup::Local => find_object_local(&doc, x, y),
+                Lookup::Edge => find_object(&doc, layer, all_layers, x, y),
+            }
+            .map(Arc::new);
             let _ = tx.send(found);
             ctx.request_repaint();
         }
@@ -553,7 +590,76 @@ fn start(app: &PhotocraftApp) -> Option<Finder> {
         all_job: None,
         all: None,
         all_mask: None,
+        box_seen: None,
+        box_since: 0.0,
+        box_done: None,
     })
+}
+
+/// The Local AI drag preview: the object inside the rectangle being dragged is highlighted. Like a
+/// hover, the lookup starts once the rectangle has rested for [`DEBOUNCE`] seconds, on a worker thread.
+fn box_update(app: &mut PhotocraftApp, boxed: [i32; 4], now: f64, ctx: &egui::Context) -> Update {
+    let Some(st) = app.session.active() else { return Update::default() };
+    let (doc_id, doc_arc) = (st.doc.id, Arc::clone(&st.doc));
+    if app.object_finder.as_ref().is_none_or(|f| f.doc != doc_id || f.brush) {
+        app.object_finder = start(app);
+    }
+    let Some(f) = app.object_finder.as_mut() else { return Update::default() };
+    if let Some(job) = &f.job {
+        match job.rx.try_recv() {
+            Ok(found) => {
+                f.job = None;
+                match found {
+                    Some(r) => {
+                        f.mask = Some((Arc::clone(&r), mask_of(&mut app.texture_serials, &r)));
+                        f.shown = Some(r);
+                    }
+                    None => {
+                        f.shown = None;
+                        f.mask = None;
+                    }
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => f.job = None,
+        }
+    }
+    if f.box_seen != Some(boxed) {
+        f.box_seen = Some(boxed);
+        f.box_since = now;
+    }
+    let rested = now - f.box_since >= DEBOUNCE;
+    if f.job.is_none() && rested && f.box_done != Some(boxed) {
+        f.box_done = Some(boxed);
+        f.job = Some(spawn_box(Arc::clone(&doc_arc), boxed, ctx.clone()));
+    }
+    if !rested && f.box_done != Some(boxed) {
+        craft::ui::runtime::frame::request_repaint_after(ctx, DEBOUNCE - (now - f.box_since).max(0.0));
+    }
+    Update { shown: f.shown.clone(), ..Update::default() }
+}
+
+/// Starts the Local AI lookup for the box `boxed` on a worker thread, as [`spawn`] does for a point.
+fn spawn_box(doc: Arc<Document>, boxed: [i32; 4], ctx: egui::Context) -> Job {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let work = {
+        let doc = Arc::clone(&doc);
+        move || {
+            let found = find_box_local(&doc, boxed).map(Arc::new);
+            let _ = tx.send(found);
+            ctx.request_repaint();
+        }
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let spawned = std::thread::Builder::new().name("object-finder-box".into()).spawn(work);
+        if spawned.is_err() {
+            // No thread: the receiver reports Disconnected and the next rest retries.
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    work();
+    Job { at: [boxed[0], boxed[1]], doc, rx }
 }
 
 /// Updates the preview for this frame and shows the highlight over `rect`, the canvas body. `at` is

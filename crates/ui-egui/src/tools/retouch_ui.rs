@@ -1369,6 +1369,30 @@ pub(crate) const OBJECT_SELECTION_MIN_RECT_SIDE: f64 = 2.0;
 /// nothing opens the reference application's alert with "Don't show again" (#12861). Both
 /// combine as the options bar's New / Add / Subtract / Intersect buttons say, with ⇧ adding, ⌥
 /// subtracting and ⇧⌥ intersecting (#12853).
+/// The box Local AI uses for a drag from `start` to `end` in document pixels: only once the rectangle is
+/// big enough to be a box rather than a click, and only with Local AI on for Object Selection.
+pub fn local_drag_box(app: &PhotocraftApp, start: [f64; 2], end: [f64; 2]) -> Option<[i32; 4]> {
+    if app.ui.tool != Tool::ObjectSelection || !app.ui.tool_options.object_local_ai {
+        return None;
+    }
+    let (w, h) = ((end[0] - start[0]).abs(), (end[1] - start[1]).abs());
+    if w < OBJECT_SELECTION_MIN_RECT_SIDE || h < OBJECT_SELECTION_MIN_RECT_SIDE {
+        return None;
+    }
+    Some([start[0].min(end[0]).floor() as i32, start[1].min(end[1]).floor() as i32, start[0].max(end[0]).ceil() as i32, start[1].max(end[1]).ceil() as i32])
+}
+
+/// The visible part of the document as `[x, y, width, height]`, for a command's `crop`: zoomed in, the
+/// model sees more detail of the area around the click or box.
+fn visible_crop(app: &PhotocraftApp) -> Value {
+    crate::canvas::document_display::active_view(app)
+        .map(|view| {
+            let r = crate::canvas::visible_doc_rect(&view);
+            json!([r.x0, r.y0, r.x1 - r.x0, r.y1 - r.y0])
+        })
+        .unwrap_or(Value::Null)
+}
+
 pub fn finish_object_selection(app: &mut PhotocraftApp, start: [f64; 2], end: [f64; 2], mods: Mods) {
     // Indexed Color and Bitmap: the reference application's alert with OK (#12867), and nothing runs.
     if let Some(why) = app.session.active().and_then(|st| photocraft_engine::smartselect_cmds::object_mode_refusal(st.doc.mode)) {
@@ -1386,14 +1410,19 @@ pub fn finish_object_selection(app: &mut PhotocraftApp, start: [f64; 2], end: [f
         mods,
         crate::tool_feedback::has_selection(app),
     ));
+    if let Some([x0, y0, x1, y1]) = local_drag_box(app, start, end) {
+        // Local AI, a rectangle: the object inside it from the local SAM model (`select.objectBox`).
+        crate::object_finder::clear(app);
+        let boxed = json!({"box": [x0, y0, x1, y1], "mode": mode, "crop": visible_crop(app)});
+        if let Err(why) = app.run("select.objectBox", boxed) {
+            let _ = crate::dialogs::alerts::alert(app, why);
+        }
+        return;
+    }
     if app.ui.tool_options.object_local_ai && (w < OBJECT_SELECTION_MIN_RECT_SIDE || h < OBJECT_SELECTION_MIN_RECT_SIDE) {
         // Local AI: the object under the click from the local SAM model (`select.objectAt`), no edge search.
         // A click that finds no model or no object says so instead of failing silently.
-        // The visible part of the document: zoomed in, the model sees more detail of the area around the click.
-        let crop = crate::canvas::document_display::active_view(app).map(|view| {
-            let r = crate::canvas::visible_doc_rect(&view);
-            json!([r.x0, r.y0, r.x1 - r.x0, r.y1 - r.y0])
-        });
+        let crop = visible_crop(app);
         let point = json!({"x": end[0].round() as i32, "y": end[1].round() as i32, "mode": mode, "crop": crop});
         if let Err(why) = app.run("select.objectAt", point) {
             let _ = crate::dialogs::alerts::alert(app, why);

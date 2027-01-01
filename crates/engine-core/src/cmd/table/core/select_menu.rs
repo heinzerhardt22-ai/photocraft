@@ -99,7 +99,8 @@ pub fn specs() -> Vec<CommandSpec> {
             has_doc,
             |s, p| {
                 // The box is the selection hint; an optional click adds a point inside it.
-                let arr = p.get("box").and_then(Value::as_array).filter(|v| v.len() == 4).ok_or_else(|| bad("select.objectBox", "`box` is [x0, y0, x1, y1]"))?;
+                let arr =
+                    p.get("box").and_then(Value::as_array).filter(|v| v.len() == 4).ok_or_else(|| bad("select.objectBox", "`box` is [x0, y0, x1, y1]"))?;
                 let mut boxed = [0i32; 4];
                 for (slot, value) in boxed.iter_mut().zip(arr) {
                     *slot = value.as_i64().ok_or_else(|| bad("select.objectBox", "`box` holds whole numbers"))? as i32;
@@ -334,9 +335,44 @@ struct ObjectPrompt {
     boxed: Option<[i32; 4]>,
 }
 
-fn object_mask(s: &mut crate::Session, cmd: &str, prompt: ObjectPrompt, crop: Option<[i32; 4]>) -> crate::Result<(u32, u32, Vec<u8>)> {
+/// The SAM model, loaded once per process and shared by clicks, hover and drag previews.
+fn shared_model(cmd: &str) -> crate::Result<std::sync::Arc<photocraft_ml::sam::SamModel>> {
+    static MODEL: std::sync::OnceLock<std::result::Result<std::sync::Arc<photocraft_ml::sam::SamModel>, String>> = std::sync::OnceLock::new();
+    MODEL
+        .get_or_init(|| {
+            let (encoder, decoder) = photocraft_ml::locate::sam_models().ok_or_else(|| "the SAM model files were not found".to_string())?;
+            photocraft_ml::sam::SamModel::load(&encoder, &decoder).map(std::sync::Arc::new).map_err(|e| e.to_string())
+        })
+        .clone()
+        .map_err(|e| bad(cmd, e))
+}
+
+/// The preview's own model session and the analysis window it last used. The window is kept while
+/// the pointer stays inside it, so moving the pointer inside one window runs only the decoder.
+struct PreviewState {
+    sam: photocraft_ml::session::SamSession,
+    window: Option<photocraft_geom::Rect>,
+}
+
+static PREVIEW: std::sync::Mutex<Option<PreviewState>> = std::sync::Mutex::new(None);
+
+/// One model analysis: the window it ran on and the mask of that window (255 selected).
+struct Analysis {
+    window: photocraft_geom::Rect,
+    mask: image::GrayImage,
+}
+
+/// Runs the object model for `prompt` on the window around it. `sticky` is a window from an earlier
+/// call; it is reused when it still holds the prompt, so the encoder does not run again.
+fn analyse(
+    cmd: &str,
+    doc: &photocraft_doc::Document,
+    sam: &mut photocraft_ml::session::SamSession,
+    prompt: ObjectPrompt,
+    crop: Option<[i32; 4]>,
+    sticky: Option<photocraft_geom::Rect>,
+) -> crate::Result<Analysis> {
     use std::hash::{Hash, Hasher};
-    let doc = s.active().ok_or_else(|| bad(cmd, "no document open"))?.doc.clone();
     let area = doc.bounds();
     // The analysis window is centred on the click, or on the middle of the box without a click.
     let (ax, ay) = match (prompt.click, prompt.boxed) {
@@ -347,48 +383,40 @@ fn object_mask(s: &mut crate::Session, cmd: &str, prompt: ObjectPrompt, crop: Op
     if !area.contains(ax, ay) {
         return Err(bad(cmd, format!("point {ax},{ay} is outside the document")));
     }
-    let (width, height) = (area.width(), area.height());
-    let window = object_window(area, ax, ay, crop);
-    let bbox = match prompt.boxed {
-        Some([x0, y0, x1, y1]) => {
-            if !(x0 < x1 && y0 < y1) {
-                return Err(bad(cmd, "the box has no area"));
-            }
-            if !(x0 >= window.x0 && y0 >= window.y0 && x1 <= window.x1 && y1 <= window.y1) {
-                return Err(bad(cmd, "the box is larger than the area the model analyses; zoom in and draw a smaller box"));
-            }
-            Some(photocraft_ml::sam::PromptBox {
-                x0: (x0 - window.x0) as f32,
-                y0: (y0 - window.y0) as f32,
-                x1: (x1 - window.x0) as f32,
-                y1: (y1 - window.y0) as f32,
-            })
-        }
-        None => None,
+    if let Some([x0, y0, x1, y1]) = prompt.boxed
+        && !(x0 < x1 && y0 < y1)
+    {
+        return Err(bad(cmd, "the box has no area"));
+    }
+    let fits = |w: photocraft_geom::Rect| match prompt.boxed {
+        Some([x0, y0, x1, y1]) => x0 >= w.x0 && y0 >= w.y0 && x1 <= w.x1 && y1 <= w.y1,
+        None => true,
     };
-    let points: Vec<photocraft_ml::sam::Point> = prompt
-        .click
-        .map(|(x, y)| photocraft_ml::sam::Point { x: (x - window.x0) as f32, y: (y - window.y0) as f32, positive: true })
-        .into_iter()
-        .collect();
+    let window = match sticky {
+        Some(w) if w.contains(ax, ay) && fits(w) => w,
+        _ => object_window(area, ax, ay, crop),
+    };
+    if !fits(window) {
+        return Err(bad(cmd, "the box is larger than the area the model analyses; zoom in and draw a smaller box"));
+    }
+    let bbox = prompt.boxed.map(|[x0, y0, x1, y1]| photocraft_ml::sam::PromptBox {
+        x0: (x0 - window.x0) as f32,
+        y0: (y0 - window.y0) as f32,
+        x1: (x1 - window.x0) as f32,
+        y1: (y1 - window.y0) as f32,
+    });
+    let points: Vec<photocraft_ml::sam::Point> =
+        prompt.click.map(|(x, y)| photocraft_ml::sam::Point { x: (x - window.x0) as f32, y: (y - window.y0) as f32, positive: true }).into_iter().collect();
     let (ww, wh) = (window.width(), window.height());
     // Flattened on white so that transparent pixels do not read as black to the model.
-    let flat = photocraft_compose::composite_to_surface(&doc, window, photocraft_color::PixelFormat::RGBA8, Some([1.0; 3]));
+    let flat = photocraft_compose::composite_to_surface(doc, window, photocraft_color::PixelFormat::RGBA8, Some([1.0; 3]));
     let rgba = flat.to_interleaved(window);
     let rgb: Vec<u8> = rgba.as_chunks::<4>().0.iter().flat_map(|px| [px[0], px[1], px[2]]).collect();
     let image = image::RgbImage::from_raw(ww, wh, rgb).ok_or_else(|| bad(cmd, "the flattened image has an unexpected size"))?;
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     (window.x0, window.y0, window.x1, window.y1).hash(&mut hasher);
     rgba.hash(&mut hasher);
-    let key = hasher.finish();
-
-    if s.object_select.is_none() {
-        let (encoder, decoder) = photocraft_ml::locate::sam_models().ok_or_else(|| bad(cmd, "the SAM model files were not found"))?;
-        let model = photocraft_ml::sam::SamModel::load(&encoder, &decoder).map_err(|e| bad(cmd, e.to_string()))?;
-        s.object_select = Some(photocraft_ml::session::SamSession::new(std::sync::Arc::new(model)));
-    }
-    let sam = s.object_select.as_mut().ok_or_else(|| bad(cmd, "the object model is not loaded"))?;
-    sam.prepare(key, &image).map_err(|e| bad(cmd, e.to_string()))?;
+    sam.prepare(hasher.finish(), &image).map_err(|e| bad(cmd, e.to_string()))?;
     let (mask, _score) = match sam.predict_with_box(&points, bbox) {
         Some(result) => result.map_err(|e| bad(cmd, e.to_string()))?,
         None => return Err(bad(cmd, "the object model returned no mask")),
@@ -396,6 +424,19 @@ fn object_mask(s: &mut crate::Session, cmd: &str, prompt: ObjectPrompt, crop: Op
     if mask.width() != ww || mask.height() != wh {
         return Err(bad(cmd, "the object mask does not match its window"));
     }
+    Ok(Analysis { window, mask })
+}
+
+fn object_mask(s: &mut crate::Session, cmd: &str, prompt: ObjectPrompt, crop: Option<[i32; 4]>) -> crate::Result<(u32, u32, Vec<u8>)> {
+    let doc = s.active().ok_or_else(|| bad(cmd, "no document open"))?.doc.clone();
+    let area = doc.bounds();
+    let (width, height) = (area.width(), area.height());
+    if s.object_select.is_none() {
+        s.object_select = Some(photocraft_ml::session::SamSession::new(shared_model(cmd)?));
+    }
+    let sam = s.object_select.as_mut().ok_or_else(|| bad(cmd, "the object model is not loaded"))?;
+    let Analysis { window, mask } = analyse(cmd, &doc, sam, prompt, crop, None)?;
+    let ww = window.width();
     // Copy the window's rows into a mask of document size; everything outside the window stays unselected.
     let mut full = vec![0u8; (width as usize) * (height as usize)];
     let (left, top) = ((window.x0 - area.x0) as usize, (window.y0 - area.y0) as usize);
@@ -404,6 +445,75 @@ fn object_mask(s: &mut crate::Session, cmd: &str, prompt: ObjectPrompt, crop: Op
         full[start..start + src.len()].copy_from_slice(src);
     }
     Ok((width, height, full))
+}
+
+/// The bounding box of the selected pixels of `analysis`, in document pixels, with their coverage
+/// as a mask of that box. `None` when nothing is selected. This is the shape the hover and drag
+/// previews draw, so they reuse the object finder's overlay.
+fn region_of(analysis: &Analysis) -> Option<photocraft_algo::selection::Region> {
+    let (w, h) = analysis.mask.dimensions();
+    let raw = analysis.mask.as_raw();
+    let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0u32, 0u32);
+    for (y, row) in raw.chunks_exact(w as usize).enumerate() {
+        for (x, &v) in row.iter().enumerate() {
+            if v != 0 {
+                x0 = x0.min(x as u32);
+                y0 = y0.min(y as u32);
+                x1 = x1.max(x as u32 + 1);
+                y1 = y1.max(y as u32 + 1);
+            }
+        }
+    }
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    let mut mask = Vec::with_capacity(((x1 - x0) * (y1 - y0)) as usize);
+    for y in y0..y1 {
+        let start = (y * w + x0) as usize;
+        mask.extend_from_slice(&raw[start..start + (x1 - x0) as usize]);
+    }
+    let bbox = photocraft_geom::Rect::from_xywh(analysis.window.x0 + x0 as i32, analysis.window.y0 + y0 as i32, x1 - x0, y1 - y0);
+    Some(photocraft_algo::selection::Region { bbox, mask })
+}
+
+/// The object Local AI finds at a click point or inside a box, for the previews. Runs on the caller's
+/// thread with the shared preview session; `None` when the model is missing or finds nothing.
+pub(crate) fn object_region(doc: &photocraft_doc::Document, click: Option<(i32, i32)>, boxed: Option<[i32; 4]>) -> Option<photocraft_algo::selection::Region> {
+    let mut guard = PREVIEW.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.is_none() {
+        let model = shared_model("object preview").ok()?;
+        *guard = Some(PreviewState { sam: photocraft_ml::session::SamSession::new(model), window: None });
+    }
+    let state = guard.as_mut()?;
+    let analysis = analyse("object preview", doc, &mut state.sam, ObjectPrompt { click, boxed }, None, state.window).ok()?;
+    state.window = Some(analysis.window);
+    region_of(&analysis)
+}
+
+#[cfg(test)]
+mod object_region_tests {
+    use super::{Analysis, region_of};
+    use photocraft_geom::Rect;
+
+    #[test]
+    fn the_region_is_the_box_of_the_selected_pixels_in_document_space() {
+        let mut mask = image::GrayImage::new(10, 8);
+        for y in 3..6 {
+            for x in 2..5 {
+                mask.put_pixel(x, y, image::Luma([255]));
+            }
+        }
+        let region = region_of(&Analysis { window: Rect::from_xywh(100, 200, 10, 8), mask }).expect("a selected area");
+        assert_eq!((region.bbox.x0, region.bbox.y0), (102, 203), "offset by the window");
+        assert_eq!((region.bbox.width(), region.bbox.height()), (3, 3));
+        assert!(region.mask.iter().all(|&v| v == 255) && region.mask.len() == 9);
+    }
+
+    #[test]
+    fn an_empty_mask_has_no_region() {
+        let mask = image::GrayImage::new(6, 6);
+        assert!(region_of(&Analysis { window: Rect::from_xywh(0, 0, 6, 6), mask }).is_none());
+    }
 }
 
 #[cfg(test)]

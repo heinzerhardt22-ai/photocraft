@@ -240,6 +240,10 @@ impl CanvasTool for RetouchTool<'_> {
             state.last = at;
             state.shift = shift;
             state.offset = offset;
+            if self.tool == Tool::ObjectSelection {
+                // Local AI previews the object inside the rectangle while it is dragged.
+                self.scope.with_app(|app| app.object_box_drag = retouch_ui::local_drag_box(app, start, end));
+            }
             self.offset_readout(&state, cx);
         } else if self.lassos() {
             state.lasso.pass(&self.probe).drag(pointer, cx);
@@ -253,6 +257,9 @@ impl CanvasTool for RetouchTool<'_> {
             return;
         }
         state.offset = None;
+        if self.tool == Tool::ObjectSelection {
+            self.scope.with_app(|app| app.object_box_drag = None);
+        }
         let Some(press) = state.press.take() else {
             if self.lassos() {
                 state.lasso.pass(&self.probe).release(pointer, cx);

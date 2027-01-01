@@ -436,6 +436,18 @@ pub fn find_object(doc: &Document, layer: Option<LayerId>, all_layers: bool, x: 
     with_doc_sampler(doc, layer, all_layers, |smp, doc| grabcut::object_at(smp, doc.bounds(), x, y, grabcut::OBJECT_AT_WORK_PX))
 }
 
+/// Object Selection's hover with Local AI (the SAM model): the object under document point `(x, y)`,
+/// from the composite of the visible layers. Used by the finder's worker thread instead of [`find_object`].
+pub fn find_object_local(doc: &Document, x: f32, y: f32) -> Option<Region> {
+    crate::cmd::table::core::select_menu::object_region(doc, Some((x.floor() as i32, y.floor() as i32)), None)
+}
+
+/// Object Selection's drag preview with Local AI: the object inside the box `[x0, y0, x1, y1]` in
+/// document pixels, from the composite of the visible layers.
+pub fn find_box_local(doc: &Document, boxed: [i32; 4]) -> Option<Region> {
+    crate::cmd::table::core::select_menu::object_region(doc, None, Some(boxed))
+}
+
 /// The Adjustment Brush's "Choose an object" (#17619, #20044): the object at document point
 /// `(x, y)` on the composite (visible layers only, whatever layer is active), by
 /// [`grabcut::choose_object_at`]: an object inside another counts as part of it, a textured area

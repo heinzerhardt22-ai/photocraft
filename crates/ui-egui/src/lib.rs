@@ -510,6 +510,9 @@ pub struct PhotocraftApp {
     pub(crate) object_finder: Option<object_finder::Finder>,
     /// Object Selection's finder, set aside while the Adjustment Brush hovers with its own (#17619).
     pub(crate) object_finder_kept: Option<object_finder::Finder>,
+    /// Object Selection with Local AI: the rectangle being dragged, in document pixels, while the
+    /// button is down. Its object is previewed live (`object_finder::box_update`).
+    pub(crate) object_box_drag: Option<[i32; 4]>,
     /// A blend mode hovered in the Layers panel, shown live (`blend_preview`).
     pub(crate) blend_preview: Option<blend_preview::BlendPreview>,
     /// An adjustment layer's Properties: the settings found and View previous state (`adjustment_bottom_row`).
