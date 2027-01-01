@@ -64,3 +64,15 @@ fn add_mode_combines_with_the_existing_selection() {
     assert_eq!(selected_at(&s, 10, 10), Some(1.0), "the first selection is kept");
     assert_eq!(selected_at(&s, 50, 10), Some(1.0), "the added half is selected");
 }
+
+/// `select.objectAt` refuses a point outside the document before it touches the model, so it needs no model files.
+#[test]
+fn an_object_point_outside_the_document_is_refused() {
+    let mut s = session_64x48();
+    let before = s.active().unwrap().history.entries();
+    for (x, y) in [(-1, 5), (5, -1), (64, 5), (5, 48)] {
+        assert!(s.execute("select.objectAt", json!({"x": x, "y": y})).is_err(), "({x}, {y}) is outside");
+        assert!(s.active().unwrap().doc.selection.is_none(), "a refused point selects nothing");
+        assert_eq!(s.active().unwrap().history.entries(), before, "a refused point adds no history step");
+    }
+}

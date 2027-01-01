@@ -229,6 +229,9 @@ pub type PackageFolderName = std::sync::Arc<dyn Fn(&str) -> String + Send + Sync
 
 #[derive(Default)]
 pub struct Session {
+    /// The local SAM model for Object Selection (`select.objectAt`), loaded on first use. Its encoder cache keeps the
+    /// last image it saw, so a click on the same image runs only the cheap decoder.
+    pub(crate) object_select: Option<photocraft_ml::session::SamSession>,
     /// The open documents, each in a `Tracked`: views key on its revision, which every write moves.
     docs: Vec<craft_tracked::Tracked<DocState>>,
     /// An SVG opened by [`Session::start_open`] and its variants draws at this × its own size

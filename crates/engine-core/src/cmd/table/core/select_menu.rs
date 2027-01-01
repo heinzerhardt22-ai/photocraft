@@ -59,35 +59,17 @@ pub fn specs() -> Vec<CommandSpec> {
                 let height = p.get("height").and_then(Value::as_u64).ok_or_else(|| bad("select.fromMask", "missing `height`"))? as u32;
                 let data = p.get("data").and_then(Value::as_str).ok_or_else(|| bad("select.fromMask", "missing `data`"))?;
                 let mode = p.get("mode").and_then(Value::as_str).unwrap_or("replace").to_string();
-                if !matches!(mode.as_str(), "replace" | "add" | "subtract" | "intersect") {
-                    return Err(bad("select.fromMask", format!("unknown `mode` {mode:?}")));
-                }
                 let bytes = base64::engine::general_purpose::STANDARD.decode(data).map_err(|e| bad("select.fromMask", format!("`data` is not base64: {e}")))?;
-                let expected = (width as usize).saturating_mul(height as usize);
-                if bytes.len() != expected {
-                    return Err(bad("select.fromMask", format!("`data` holds {} bytes, expected {expected}", bytes.len())));
-                }
-                s.edit("Selection from Mask", |doc, _| {
-                    let area = doc.bounds();
-                    if area.width() != width || area.height() != height {
-                        return Err(bad("select.fromMask", format!("mask {width}x{height} does not match the document")));
-                    }
-                    use photocraft_algo::selection as sel;
-                    let shape = Surface::from_interleaved(photocraft_color::PixelFormat::GRAY8, area, &bytes);
-                    let old = doc.selection.take();
-                    let combined = match (mode.as_str(), old) {
-                        ("add", Some(o)) => sel::combine_sparse(&o, &shape, area, |a, b| a.max(b)),
-                        ("subtract", Some(o)) => sel::combine_sparse(&o, &shape, area, |a, b| a * (1.0 - b)),
-                        ("intersect", Some(o)) => sel::combine_surfaces(&o, &shape, area, |a, b| a.min(b)),
-                        ("subtract" | "intersect", None) => Surface::new(photocraft_color::PixelFormat::GRAY8),
-                        _ => shape,
-                    };
-                    doc.selection = has_on_canvas_pixels(&combined, area).then_some(combined);
-                    Ok(())
-                })?;
-                Ok(Value::Null)
+                apply_mask(s, width, height, &bytes, &mode)
             }
         ),
+        cmd!("select.objectAt", "Object Selection", [], None, r##"{"x":i32,"y":i32,"mode":"replace|add|subtract|intersect"="replace"}"##, has_doc, |s, p| {
+            let get = |k: &str| int_i32("select.objectAt", p, k).and_then(|v| v.ok_or_else(|| bad("select.objectAt", format!("missing `{k}`"))));
+            let (x, y) = (get("x")?, get("y")?);
+            let mode = p.get("mode").and_then(Value::as_str).unwrap_or("replace").to_string();
+            let (width, height, mask) = object_mask(s, x, y)?;
+            apply_mask(s, width, height, &mask, &mode)
+        }),
         cmd!(
             "select.rect",
             "Rectangular Selection",
@@ -230,3 +212,71 @@ mod select_inverse_empty_tests;
 #[cfg(test)]
 #[path = "../../../select_inverse_history_name_tests.rs"]
 mod select_inverse_history_name_tests;
+
+/// Applies a GRAY8 mask of document size to the selection with `mode` (replace, add, subtract or intersect). Shared by
+/// `select.fromMask` and `select.objectAt`.
+pub(crate) fn apply_mask(s: &mut crate::Session, width: u32, height: u32, bytes: &[u8], mode: &str) -> crate::Result<Value> {
+    if !matches!(mode, "replace" | "add" | "subtract" | "intersect") {
+        return Err(bad("select.fromMask", format!("unknown `mode` {mode:?}")));
+    }
+    let expected = (width as usize).saturating_mul(height as usize);
+    if bytes.len() != expected {
+        return Err(bad("select.fromMask", format!("`data` holds {} bytes, expected {expected}", bytes.len())));
+    }
+    s.edit("Selection from Mask", |doc, _| {
+        let area = doc.bounds();
+        if area.width() != width || area.height() != height {
+            return Err(bad("select.fromMask", format!("mask {width}x{height} does not match the document")));
+        }
+        use photocraft_algo::selection as sel;
+        let shape = Surface::from_interleaved(photocraft_color::PixelFormat::GRAY8, area, bytes);
+        let old = doc.selection.take();
+        let combined = match (mode, old) {
+            ("add", Some(o)) => sel::combine_sparse(&o, &shape, area, |a, b| a.max(b)),
+            ("subtract", Some(o)) => sel::combine_sparse(&o, &shape, area, |a, b| a * (1.0 - b)),
+            ("intersect", Some(o)) => sel::combine_surfaces(&o, &shape, area, |a, b| a.min(b)),
+            ("subtract" | "intersect", None) => Surface::new(photocraft_color::PixelFormat::GRAY8),
+            _ => shape,
+        };
+        doc.selection = has_on_canvas_pixels(&combined, area).then_some(combined);
+        Ok(())
+    })?;
+    Ok(Value::Null)
+}
+
+/// The object under the document point (x, y) as a GRAY8 mask of document size, from the local SAM model. The model
+/// loads on first use, and the encoder runs again only when the flattened image has changed since the last call.
+fn object_mask(s: &mut crate::Session, x: i32, y: i32) -> crate::Result<(u32, u32, Vec<u8>)> {
+    use std::hash::{Hash, Hasher};
+    let doc = s.active().ok_or_else(|| bad("select.objectAt", "no document open"))?.doc.clone();
+    let area = doc.bounds();
+    if !area.contains(x, y) {
+        return Err(bad("select.objectAt", format!("point {x},{y} is outside the document")));
+    }
+    let (width, height) = (area.width(), area.height());
+    // Flattened on white so that transparent pixels do not read as black to the model.
+    let flat = photocraft_compose::flatten_to_surface(&doc, photocraft_color::PixelFormat::RGBA8, Some([1.0; 3]));
+    let rgba = flat.to_interleaved(area);
+    let rgb: Vec<u8> = rgba.as_chunks::<4>().0.iter().flat_map(|px| [px[0], px[1], px[2]]).collect();
+    let image = image::RgbImage::from_raw(width, height, rgb).ok_or_else(|| bad("select.objectAt", "the flattened image has an unexpected size"))?;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    rgba.hash(&mut hasher);
+    let key = hasher.finish();
+
+    if s.object_select.is_none() {
+        let (encoder, decoder) = photocraft_ml::locate::sam_models().ok_or_else(|| bad("select.objectAt", "the SAM model files were not found"))?;
+        let model = photocraft_ml::sam::SamModel::load(&encoder, &decoder).map_err(|e| bad("select.objectAt", e.to_string()))?;
+        s.object_select = Some(photocraft_ml::session::SamSession::new(std::sync::Arc::new(model)));
+    }
+    let sam = s.object_select.as_mut().ok_or_else(|| bad("select.objectAt", "the object model is not loaded"))?;
+    sam.prepare(key, &image).map_err(|e| bad("select.objectAt", e.to_string()))?;
+    let point = photocraft_ml::sam::Point { x: x as f32, y: y as f32, positive: true };
+    let (mask, _score) = match sam.predict(&[point]) {
+        Some(result) => result.map_err(|e| bad("select.objectAt", e.to_string()))?,
+        None => return Err(bad("select.objectAt", "the object model returned no mask")),
+    };
+    if mask.width() != width || mask.height() != height {
+        return Err(bad("select.objectAt", "the object mask does not match the document"));
+    }
+    Ok((width, height, mask.into_raw()))
+}
