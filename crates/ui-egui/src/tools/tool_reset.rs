@@ -398,6 +398,7 @@ pub fn option_keys(tool: Tool) -> &'static [&'static str] {
                 object_subtract,
                 object_finder_mode,
                 object_hard_edge,
+                object_local_ai,
                 object_overlay_color,
                 object_overlay_outline,
                 object_overlay_opacity,

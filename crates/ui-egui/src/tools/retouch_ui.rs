@@ -1386,6 +1386,16 @@ pub fn finish_object_selection(app: &mut PhotocraftApp, start: [f64; 2], end: [f
         mods,
         crate::tool_feedback::has_selection(app),
     ));
+    if app.ui.tool_options.object_local_ai && (w < OBJECT_SELECTION_MIN_RECT_SIDE || h < OBJECT_SELECTION_MIN_RECT_SIDE) {
+        // Local AI: the object under the click from the local SAM model (`select.objectAt`), no edge search.
+        // A click that finds no model or no object says so instead of failing silently.
+        let point = json!({"x": end[0].round() as i32, "y": end[1].round() as i32, "mode": mode});
+        if let Err(why) = app.run("select.objectAt", point) {
+            let _ = crate::dialogs::alerts::alert(app, why);
+        }
+        crate::object_finder::clear(app);
+        return;
+    }
     if (w < OBJECT_SELECTION_MIN_RECT_SIDE || h < OBJECT_SELECTION_MIN_RECT_SIDE) && app.ui.tool_options.object_finder {
         // Object Finder (#4087): the object under the click, as hovering highlighted it.
         // A click that finds nothing stays silent, as in the reference application (#12861):

@@ -461,6 +461,10 @@ pub struct ToolOptions {
     pub object_finder_mode: ObjectFinderMode,
     /// Object Selection › Hard Edge (#12855): off, the result gets a softer, slightly wider rim.
     pub object_hard_edge: bool,
+    /// Object Selection › Local AI: a click selects the object under it with the local SAM model
+    /// (`select.objectAt`) instead of the edge finder. Off by default.
+    #[serde(default)]
+    pub object_local_ai: bool,
     /// Object Selection › gear › Overlay Options › Color (#12860): the id of the hover tint's colour
     /// in [`crate::object_finder::OVERLAY_COLORS`], `"magenta"` by default.
     #[serde(default = "default_object_overlay_color")]
@@ -1201,6 +1205,7 @@ impl Default for ToolOptions {
             object_subtract: true,
             object_finder_mode: ObjectFinderMode::Auto,
             object_hard_edge: true,
+            object_local_ai: false,
             object_overlay_color: default_object_overlay_color(),
             object_overlay_outline: 0.0,
             object_overlay_opacity: 32.0,

@@ -203,9 +203,10 @@ pub(super) fn object_selection(ui: &mut egui::Ui, app: &mut PhotocraftApp) -> Op
     crate::panels::options_bar::selection::operation_segments(app, ui, true);
     Divider::vertical().show(ui);
     let alert = finder_buttons(app, ui);
-    let (sample_all, hard_edge) = bind_tracked!(app.ui.tool_options => sample_all.object_selection, object_hard_edge);
+    let (sample_all, hard_edge, local_ai) = bind_tracked!(app.ui.tool_options => sample_all.object_selection, object_hard_edge, object_local_ai);
     check(ui, tl!("Sample All Layers"), sample_all, true, None);
     check(ui, tl!("Hard Edge"), hard_edge, true, None);
+    check(ui, tl!("Local AI"), local_ai, true, None);
     Divider::vertical().show(ui);
     select_subject(app, ui, tl!("No subject found — try a rectangle around the object"));
     alert
