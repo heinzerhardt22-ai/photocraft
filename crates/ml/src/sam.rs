@@ -57,10 +57,19 @@ pub struct SamModel {
 }
 
 /// The process-wide ONNX Runtime environment, created on first use. The runtime library is
-/// found through `ORT_DYLIB_PATH`.
+/// taken from the first place [`crate::locate`] finds it; without one, the loader's default
+/// search applies.
 fn environment() -> Result<&'static Environment> {
     static ENV: OnceLock<std::result::Result<Environment, String>> = OnceLock::new();
-    ENV.get_or_init(|| ort::init().build().map_err(|e| e.to_string())).as_ref().map_err(|e| MlError::Load(format!("ONNX Runtime: {e}")))
+    ENV.get_or_init(|| {
+        let builder = match crate::locate::runtime_library() {
+            Some(path) => ort::init_from(&path).map_err(|e| e.to_string())?,
+            None => ort::init(),
+        };
+        builder.build().map_err(|e| e.to_string())
+    })
+    .as_ref()
+    .map_err(|e| MlError::Load(format!("ONNX Runtime: {e}")))
 }
 
 fn build_session(path: &Path) -> Result<Session> {

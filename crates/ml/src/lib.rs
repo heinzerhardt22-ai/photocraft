@@ -3,6 +3,7 @@
 //! Nothing here sends pixels anywhere: models are files on disk and run on the CPU through
 //! ONNX Runtime. The first model is Segment Anything 2.1 (tiny), see [`sam`].
 
+pub mod locate;
 pub mod sam;
 pub mod session;
 
