@@ -1,7 +1,7 @@
 //! Keeps the encoder result for the current image, so each point prompt only runs the decoder.
 
 use crate::Result;
-use crate::sam::{Embedding, Point, SamModel};
+use crate::sam::{Embedding, Point, PromptBox, SamModel};
 use image::{GrayImage, RgbImage};
 use std::sync::Arc;
 
@@ -37,8 +37,13 @@ impl SamSession {
 
     /// Runs the decoder on the prepared image. Returns `None` when no image is prepared.
     pub fn predict(&self, points: &[Point]) -> Option<Result<(GrayImage, f32)>> {
+        self.predict_with_box(points, None)
+    }
+
+    /// Like [`predict`](Self::predict), with an optional box in the same pixel coordinates.
+    pub fn predict_with_box(&self, points: &[Point], bbox: Option<PromptBox>) -> Option<Result<(GrayImage, f32)>> {
         let (_, emb) = self.cached.as_ref()?;
-        Some(self.model.segment(emb, points))
+        Some(self.model.segment_with_box(emb, points, bbox))
     }
 
     /// How many times the encoder has run in this session. Used by the tests.

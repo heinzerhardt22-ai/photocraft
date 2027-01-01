@@ -23,6 +23,37 @@ pub struct Point {
     pub positive: bool,
 }
 
+/// A rectangle in original image pixels, used as a box prompt. Corners are `(x0, y0)` and `(x1, y1)`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PromptBox {
+    pub x0: f32,
+    pub y0: f32,
+    pub x1: f32,
+    pub y1: f32,
+}
+
+/// Builds the decoder's point coordinates and labels, scaled to the model input. A box comes
+/// first as its two corners (labels 2 and 3), then the points (1 positive, 0 negative).
+fn prompt_arrays(points: &[Point], bbox: Option<PromptBox>, scale: f32) -> Result<(Vec<f32>, Vec<f32>)> {
+    if points.is_empty() && bbox.is_none() {
+        return Err(MlError::InvalidInput("a point or a box is needed".into()));
+    }
+    let mut coords = Vec::with_capacity((points.len() + 2) * 2);
+    let mut labels = Vec::with_capacity(points.len() + 2);
+    if let Some(b) = bbox {
+        if !(b.x1 > b.x0 && b.y1 > b.y0) {
+            return Err(MlError::InvalidInput("the box has no area".into()));
+        }
+        coords.extend([b.x0 * scale, b.y0 * scale, b.x1 * scale, b.y1 * scale]);
+        labels.extend([2.0f32, 3.0]);
+    }
+    for p in points {
+        coords.extend([p.x * scale, p.y * scale]);
+        labels.push(if p.positive { 1.0f32 } else { 0.0 });
+    }
+    Ok((coords, labels))
+}
+
 /// A dense tensor: shape and row-major data.
 #[derive(Debug, Clone)]
 struct Dense {
@@ -184,17 +215,14 @@ impl SamModel {
     /// Runs the decoder for a set of points on an embedded image. Returns the mask with the
     /// best predicted IoU and that IoU.
     pub fn segment(&self, emb: &Embedding, points: &[Point]) -> Result<(GrayImage, f32)> {
-        if points.is_empty() {
-            return Err(MlError::InvalidInput("at least one point is needed".into()));
-        }
-        let n = points.len();
-        let mut coords = Vec::with_capacity(n * 2);
-        let mut labels = Vec::with_capacity(n);
-        for p in points {
-            coords.push(p.x * emb.scale);
-            coords.push(p.y * emb.scale);
-            labels.push(if p.positive { 1.0f32 } else { 0.0 });
-        }
+        self.segment_with_box(emb, points, None)
+    }
+
+    /// Like [`segment`](Self::segment), with an optional box prompt in original image pixels.
+    /// The box narrows the result to what lies inside it; points can still add or exclude parts.
+    pub fn segment_with_box(&self, emb: &Embedding, points: &[Point], bbox: Option<PromptBox>) -> Result<(GrayImage, f32)> {
+        let (coords, labels) = prompt_arrays(points, bbox, emb.scale)?;
+        let n = labels.len();
         let low = SAM_LOW_RES as i64;
         let mask_input = (vec![1, 1, low, low], vec![0.0f32; SAM_LOW_RES * SAM_LOW_RES]);
         let has_mask = (vec![1i64], vec![0.0f32]);
@@ -248,6 +276,23 @@ mod tests {
         let (_, scale, valid_w, valid_h) = preprocess(&img);
         assert!((scale - 1024.0 / 4000.0).abs() < 1e-6);
         assert_eq!((valid_w, valid_h), (1024, 512));
+    }
+
+    #[test]
+    fn a_box_comes_first_as_two_corners_before_the_points() {
+        let b = PromptBox { x0: 10.0, y0: 20.0, x1: 30.0, y1: 40.0 };
+        let p = Point { x: 12.0, y: 22.0, positive: false };
+        let (coords, labels) = prompt_arrays(&[p], Some(b), 0.5).expect("a box and a point");
+        assert_eq!(labels, vec![2.0, 3.0, 0.0]);
+        assert_eq!(&coords[..4], &[5.0, 10.0, 15.0, 20.0]);
+        assert_eq!(&coords[4..], &[6.0, 11.0]);
+    }
+
+    #[test]
+    fn a_box_without_area_and_no_prompt_are_refused() {
+        let flat = PromptBox { x0: 5.0, y0: 5.0, x1: 5.0, y1: 9.0 };
+        assert!(prompt_arrays(&[], Some(flat), 1.0).is_err());
+        assert!(prompt_arrays(&[], None, 1.0).is_err());
     }
 
     #[test]

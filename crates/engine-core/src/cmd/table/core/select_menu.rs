@@ -85,7 +85,43 @@ pub fn specs() -> Vec<CommandSpec> {
                     }
                     Some(_) => return Err(bad("select.objectAt", "`crop` is [x, y, width, height]")),
                 };
-                let (width, height, mask) = object_mask(s, x, y, crop)?;
+                let prompt = ObjectPrompt { click: Some((x, y)), boxed: None };
+                let (width, height, mask) = object_mask(s, "select.objectAt", prompt, crop)?;
+                apply_mask(s, width, height, &mask, &mode)
+            }
+        ),
+        cmd!(
+            "select.objectBox",
+            "Object Selection from Box",
+            [],
+            None,
+            r##"{"box":[x0,y0,x1,y1],"x":i32?,"y":i32?,"mode":"replace|add|subtract|intersect"="replace","crop":[x,y,width,height]?}"##,
+            has_doc,
+            |s, p| {
+                // The box is the selection hint; an optional click adds a point inside it.
+                let arr = p.get("box").and_then(Value::as_array).filter(|v| v.len() == 4).ok_or_else(|| bad("select.objectBox", "`box` is [x0, y0, x1, y1]"))?;
+                let mut boxed = [0i32; 4];
+                for (slot, value) in boxed.iter_mut().zip(arr) {
+                    *slot = value.as_i64().ok_or_else(|| bad("select.objectBox", "`box` holds whole numbers"))? as i32;
+                }
+                let click = match (int_i32("select.objectBox", p, "x")?, int_i32("select.objectBox", p, "y")?) {
+                    (Some(x), Some(y)) => Some((x, y)),
+                    _ => None,
+                };
+                let mode = p.get("mode").and_then(Value::as_str).unwrap_or("replace").to_string();
+                let crop = match p.get("crop") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::Array(v)) if v.len() == 4 => {
+                        let mut out = [0i32; 4];
+                        for (slot, value) in out.iter_mut().zip(v) {
+                            *slot = value.as_i64().ok_or_else(|| bad("select.objectBox", "`crop` holds whole numbers"))? as i32;
+                        }
+                        Some(out)
+                    }
+                    Some(_) => return Err(bad("select.objectBox", "`crop` is [x, y, width, height]")),
+                };
+                let prompt = ObjectPrompt { click, boxed: Some(boxed) };
+                let (width, height, mask) = object_mask(s, "select.objectBox", prompt, crop)?;
                 apply_mask(s, width, height, &mask, &mode)
             }
         ),
@@ -291,40 +327,74 @@ fn window_axis(start: i32, len: i32, point: i32, max: i32) -> (i32, i32) {
 /// The object under the document point (x, y) as a GRAY8 mask of document size, from the local SAM model. The model
 /// sees [`object_window`] at full resolution. It loads on first use, and the encoder runs again only when the window's
 /// pixels have changed since the last call.
-fn object_mask(s: &mut crate::Session, x: i32, y: i32, crop: Option<[i32; 4]>) -> crate::Result<(u32, u32, Vec<u8>)> {
+/// What the object model is asked to select: a click point, a box, or both.
+#[derive(Clone, Copy)]
+struct ObjectPrompt {
+    click: Option<(i32, i32)>,
+    boxed: Option<[i32; 4]>,
+}
+
+fn object_mask(s: &mut crate::Session, cmd: &str, prompt: ObjectPrompt, crop: Option<[i32; 4]>) -> crate::Result<(u32, u32, Vec<u8>)> {
     use std::hash::{Hash, Hasher};
-    let doc = s.active().ok_or_else(|| bad("select.objectAt", "no document open"))?.doc.clone();
+    let doc = s.active().ok_or_else(|| bad(cmd, "no document open"))?.doc.clone();
     let area = doc.bounds();
-    if !area.contains(x, y) {
-        return Err(bad("select.objectAt", format!("point {x},{y} is outside the document")));
+    // The analysis window is centred on the click, or on the middle of the box without a click.
+    let (ax, ay) = match (prompt.click, prompt.boxed) {
+        (Some(p), _) => p,
+        (None, Some([x0, y0, x1, y1])) => ((x0 + x1) / 2, (y0 + y1) / 2),
+        (None, None) => return Err(bad(cmd, "a point or a box is needed")),
+    };
+    if !area.contains(ax, ay) {
+        return Err(bad(cmd, format!("point {ax},{ay} is outside the document")));
     }
     let (width, height) = (area.width(), area.height());
-    let window = object_window(area, x, y, crop);
+    let window = object_window(area, ax, ay, crop);
+    let bbox = match prompt.boxed {
+        Some([x0, y0, x1, y1]) => {
+            if !(x0 < x1 && y0 < y1) {
+                return Err(bad(cmd, "the box has no area"));
+            }
+            if !(x0 >= window.x0 && y0 >= window.y0 && x1 <= window.x1 && y1 <= window.y1) {
+                return Err(bad(cmd, "the box is larger than the area the model analyses; zoom in and draw a smaller box"));
+            }
+            Some(photocraft_ml::sam::PromptBox {
+                x0: (x0 - window.x0) as f32,
+                y0: (y0 - window.y0) as f32,
+                x1: (x1 - window.x0) as f32,
+                y1: (y1 - window.y0) as f32,
+            })
+        }
+        None => None,
+    };
+    let points: Vec<photocraft_ml::sam::Point> = prompt
+        .click
+        .map(|(x, y)| photocraft_ml::sam::Point { x: (x - window.x0) as f32, y: (y - window.y0) as f32, positive: true })
+        .into_iter()
+        .collect();
     let (ww, wh) = (window.width(), window.height());
     // Flattened on white so that transparent pixels do not read as black to the model.
     let flat = photocraft_compose::composite_to_surface(&doc, window, photocraft_color::PixelFormat::RGBA8, Some([1.0; 3]));
     let rgba = flat.to_interleaved(window);
     let rgb: Vec<u8> = rgba.as_chunks::<4>().0.iter().flat_map(|px| [px[0], px[1], px[2]]).collect();
-    let image = image::RgbImage::from_raw(ww, wh, rgb).ok_or_else(|| bad("select.objectAt", "the flattened image has an unexpected size"))?;
+    let image = image::RgbImage::from_raw(ww, wh, rgb).ok_or_else(|| bad(cmd, "the flattened image has an unexpected size"))?;
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     (window.x0, window.y0, window.x1, window.y1).hash(&mut hasher);
     rgba.hash(&mut hasher);
     let key = hasher.finish();
 
     if s.object_select.is_none() {
-        let (encoder, decoder) = photocraft_ml::locate::sam_models().ok_or_else(|| bad("select.objectAt", "the SAM model files were not found"))?;
-        let model = photocraft_ml::sam::SamModel::load(&encoder, &decoder).map_err(|e| bad("select.objectAt", e.to_string()))?;
+        let (encoder, decoder) = photocraft_ml::locate::sam_models().ok_or_else(|| bad(cmd, "the SAM model files were not found"))?;
+        let model = photocraft_ml::sam::SamModel::load(&encoder, &decoder).map_err(|e| bad(cmd, e.to_string()))?;
         s.object_select = Some(photocraft_ml::session::SamSession::new(std::sync::Arc::new(model)));
     }
-    let sam = s.object_select.as_mut().ok_or_else(|| bad("select.objectAt", "the object model is not loaded"))?;
-    sam.prepare(key, &image).map_err(|e| bad("select.objectAt", e.to_string()))?;
-    let point = photocraft_ml::sam::Point { x: (x - window.x0) as f32, y: (y - window.y0) as f32, positive: true };
-    let (mask, _score) = match sam.predict(&[point]) {
-        Some(result) => result.map_err(|e| bad("select.objectAt", e.to_string()))?,
-        None => return Err(bad("select.objectAt", "the object model returned no mask")),
+    let sam = s.object_select.as_mut().ok_or_else(|| bad(cmd, "the object model is not loaded"))?;
+    sam.prepare(key, &image).map_err(|e| bad(cmd, e.to_string()))?;
+    let (mask, _score) = match sam.predict_with_box(&points, bbox) {
+        Some(result) => result.map_err(|e| bad(cmd, e.to_string()))?,
+        None => return Err(bad(cmd, "the object model returned no mask")),
     };
     if mask.width() != ww || mask.height() != wh {
-        return Err(bad("select.objectAt", "the object mask does not match its window"));
+        return Err(bad(cmd, "the object mask does not match its window"));
     }
     // Copy the window's rows into a mask of document size; everything outside the window stays unselected.
     let mut full = vec![0u8; (width as usize) * (height as usize)];

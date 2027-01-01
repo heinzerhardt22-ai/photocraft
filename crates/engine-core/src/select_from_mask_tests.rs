@@ -76,3 +76,21 @@ fn an_object_point_outside_the_document_is_refused() {
         assert_eq!(s.active().unwrap().history.entries(), before, "a refused point adds no history step");
     }
 }
+
+/// `select.objectBox` refuses a box it cannot use before it touches the model, so it needs no model files.
+#[test]
+fn a_box_that_cannot_be_used_is_refused() {
+    let mut s = session_64x48();
+    let before = s.active().unwrap().history.entries();
+    let refused = [
+        json!({"box": [10, 10, 10, 30]}),      // no width
+        json!({"box": [10, 10, 70, 30]}),      // reaches past the document
+        json!({"box": [10, 10, 20]}),          // not four numbers
+        json!({"box": [-5, 2, 20, 30]}),       // starts before the document
+    ];
+    for params in refused {
+        assert!(s.execute("select.objectBox", params.clone()).is_err(), "{params} is refused");
+        assert!(s.active().unwrap().doc.selection.is_none(), "a refused box selects nothing");
+        assert_eq!(s.active().unwrap().history.entries(), before, "a refused box adds no history step");
+    }
+}
