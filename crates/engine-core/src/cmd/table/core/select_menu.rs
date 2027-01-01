@@ -47,6 +47,48 @@ pub fn specs() -> Vec<CommandSpec> {
             Ok(Value::Null)
         }),
         cmd!(
+            "select.fromMask",
+            "Selection from Mask",
+            [],
+            None,
+            r##"{"width":u32,"height":u32,"data":"base64 GRAY8, row-major, 255 = selected","mode":"replace|add|subtract|intersect"="replace"}"##,
+            has_doc,
+            |s, p| {
+                use base64::Engine as _;
+                let width = p.get("width").and_then(Value::as_u64).ok_or_else(|| bad("select.fromMask", "missing `width`"))? as u32;
+                let height = p.get("height").and_then(Value::as_u64).ok_or_else(|| bad("select.fromMask", "missing `height`"))? as u32;
+                let data = p.get("data").and_then(Value::as_str).ok_or_else(|| bad("select.fromMask", "missing `data`"))?;
+                let mode = p.get("mode").and_then(Value::as_str).unwrap_or("replace").to_string();
+                if !matches!(mode.as_str(), "replace" | "add" | "subtract" | "intersect") {
+                    return Err(bad("select.fromMask", format!("unknown `mode` {mode:?}")));
+                }
+                let bytes = base64::engine::general_purpose::STANDARD.decode(data).map_err(|e| bad("select.fromMask", format!("`data` is not base64: {e}")))?;
+                let expected = (width as usize).saturating_mul(height as usize);
+                if bytes.len() != expected {
+                    return Err(bad("select.fromMask", format!("`data` holds {} bytes, expected {expected}", bytes.len())));
+                }
+                s.edit("Selection from Mask", |doc, _| {
+                    let area = doc.bounds();
+                    if area.width() != width || area.height() != height {
+                        return Err(bad("select.fromMask", format!("mask {width}x{height} does not match the document")));
+                    }
+                    use photocraft_algo::selection as sel;
+                    let shape = Surface::from_interleaved(photocraft_color::PixelFormat::GRAY8, area, &bytes);
+                    let old = doc.selection.take();
+                    let combined = match (mode.as_str(), old) {
+                        ("add", Some(o)) => sel::combine_sparse(&o, &shape, area, |a, b| a.max(b)),
+                        ("subtract", Some(o)) => sel::combine_sparse(&o, &shape, area, |a, b| a * (1.0 - b)),
+                        ("intersect", Some(o)) => sel::combine_surfaces(&o, &shape, area, |a, b| a.min(b)),
+                        ("subtract" | "intersect", None) => Surface::new(photocraft_color::PixelFormat::GRAY8),
+                        _ => shape,
+                    };
+                    doc.selection = has_on_canvas_pixels(&combined, area).then_some(combined);
+                    Ok(())
+                })?;
+                Ok(Value::Null)
+            }
+        ),
+        cmd!(
             "select.rect",
             "Rectangular Selection",
             [],
