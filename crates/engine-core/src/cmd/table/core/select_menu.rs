@@ -373,6 +373,7 @@ fn analyse(
     prompt: ObjectPrompt,
     crop: Option<[i32; 4]>,
     sticky: Option<photocraft_geom::Rect>,
+    prefer_part: bool,
 ) -> crate::Result<Analysis> {
     use std::hash::{Hash, Hasher};
     let area = doc.bounds();
@@ -419,10 +420,19 @@ fn analyse(
     (window.x0, window.y0, window.x1, window.y1).hash(&mut hasher);
     rgba.hash(&mut hasher);
     sam.prepare(hasher.finish(), &image).map_err(|e| bad(cmd, e.to_string()))?;
-    let (mask, _score) = match sam.predict_with_box(&points, bbox) {
-        Some(result) => result.map_err(|e| bad(cmd, e.to_string()))?,
-        None => return Err(bad(cmd, "the object model returned no mask")),
-    };
+    let mask = if prefer_part {
+        // A preview takes the smallest of the decoder's masks that is nearly as good as the best one.
+        match sam.predict_all_with_box(&points, bbox) {
+            Some(result) => smallest_good_mask(result.map_err(|e| bad(cmd, e.to_string()))?),
+            None => None,
+        }
+    } else {
+        match sam.predict_with_box(&points, bbox) {
+            Some(result) => Some(result.map_err(|e| bad(cmd, e.to_string()))?.0),
+            None => None,
+        }
+    }
+    .ok_or_else(|| bad(cmd, "the object model returned no mask"))?;
     if mask.width() != ww || mask.height() != wh {
         return Err(bad(cmd, "the object mask does not match its window"));
     }
@@ -437,7 +447,7 @@ fn object_mask(s: &mut crate::Session, cmd: &str, prompt: ObjectPrompt, crop: Op
         s.object_select = Some(photocraft_ml::session::SamSession::new(shared_model(cmd)?));
     }
     let sam = s.object_select.as_mut().ok_or_else(|| bad(cmd, "the object model is not loaded"))?;
-    let Analysis { window, mask } = analyse(cmd, &doc, sam, prompt, crop, None)?;
+    let Analysis { window, mask } = analyse(cmd, &doc, sam, prompt, crop, None, false)?;
     let ww = window.width();
     // Copy the window's rows into a mask of document size; everything outside the window stays unselected.
     let mut full = vec![0u8; (width as usize) * (height as usize)];
@@ -447,6 +457,12 @@ fn object_mask(s: &mut crate::Session, cmd: &str, prompt: ObjectPrompt, crop: Op
         full[start..start + src.len()].copy_from_slice(src);
     }
     Ok((width, height, full))
+}
+
+/// The smallest mask whose predicted quality is at least 0.8 of the best one; `None` for no masks.
+fn smallest_good_mask(masks: Vec<(image::GrayImage, f32)>) -> Option<image::GrayImage> {
+    let best = masks.iter().map(|(_, iou)| *iou).fold(f32::MIN, f32::max);
+    masks.into_iter().filter(|(_, iou)| *iou >= best * 0.8).min_by_key(|(mask, _)| mask.as_raw().iter().filter(|&&v| v != 0).count()).map(|(mask, _)| mask)
 }
 
 /// The bounding box of the selected pixels of `analysis`, in document pixels, with their coverage
@@ -487,7 +503,7 @@ pub(crate) fn object_region(doc: &photocraft_doc::Document, click: Option<(i32, 
         *guard = Some(PreviewState { sam: photocraft_ml::session::SamSession::new(model), window: None, candidates: None });
     }
     let state = guard.as_mut()?;
-    let analysis = analyse("object preview", doc, &mut state.sam, ObjectPrompt { click, boxed }, None, state.window).ok()?;
+    let analysis = analyse("object preview", doc, &mut state.sam, ObjectPrompt { click, boxed }, None, state.window, true).ok()?;
     state.window = Some(analysis.window);
     region_of(&analysis)
 }
@@ -509,7 +525,7 @@ pub(crate) fn object_candidates(doc: &photocraft_doc::Document, at: (i32, i32)) 
         *guard = Some(PreviewState { sam: photocraft_ml::session::SamSession::new(model), window: None, candidates: None });
     }
     let Some(state) = guard.as_mut() else { return Vec::new() };
-    let Ok(analysis) = analyse("object preview", doc, &mut state.sam, ObjectPrompt { click: Some(at), boxed: None }, None, state.window) else {
+    let Ok(analysis) = analyse("object preview", doc, &mut state.sam, ObjectPrompt { click: Some(at), boxed: None }, None, state.window, false) else {
         return Vec::new();
     };
     state.window = Some(analysis.window);

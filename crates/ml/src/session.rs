@@ -48,8 +48,13 @@ impl SamSession {
 
     /// Like [`predict`](Self::predict), but returns every mask the decoder makes (see `segment_all_with_box`).
     pub fn predict_all(&self, points: &[Point]) -> Option<Result<Vec<(GrayImage, f32)>>> {
+        self.predict_all_with_box(points, None)
+    }
+
+    /// Like [`predict_all`](Self::predict_all), with an optional box in the same pixel coordinates.
+    pub fn predict_all_with_box(&self, points: &[Point], bbox: Option<PromptBox>) -> Option<Result<Vec<(GrayImage, f32)>>> {
         let (_, emb) = self.cached.as_ref()?;
-        Some(self.model.segment_all_with_box(emb, points, None))
+        Some(self.model.segment_all_with_box(emb, points, bbox))
     }
 
     /// How many times the encoder has run in this session. Used by the tests.
